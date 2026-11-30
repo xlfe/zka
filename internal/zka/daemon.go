@@ -1780,32 +1780,29 @@ func (d *Daemon) updateManifest(req manifestUpdateRequest) (*Workspace, error) {
 			staleTopologyBase = false
 		}
 	}
-	stableTopology, err := stabilizeTopologyIDs(workspace.ID, previousTopology, req.Manifest.Topology)
-	if err != nil {
-		return nil, err
+	// An attachment can already render the published layout while its recorded
+	// baseline is stale. Prove that against the current target under the commit
+	// lock before falling back to rebasing from the older verified layout.
+	var stableTopology []Node
+	if staleTopologyBase {
+		current, currentErr := stabilizeTopologyIDs(workspace.ID, workspace.Topology.Roots, req.Manifest.Topology)
+		if currentErr == nil && validateAdmissionProjection(workspace, workspace.Topology.Roots, current) == nil {
+			stableTopology = current
+			staleTopologyBase = false
+		}
+	}
+	if stableTopology == nil {
+		stableTopology, err = stabilizeTopologyIDs(workspace.ID, previousTopology, req.Manifest.Topology)
+		if err != nil {
+			return nil, err
+		}
+		if intent == topologyUpdateAdmission {
+			if err := validateAdmissionProjection(workspace, previousTopology, stableTopology); err != nil {
+				return nil, err
+			}
+		}
 	}
 	capturedPanes := topologyPaneIDs(stableTopology)
-	if intent == topologyUpdateAdmission {
-		baselinePanes := topologyPaneIDs(previousTopology)
-		projected := projectTopologyPanes(stableTopology, baselinePanes)
-		projected, err = stabilizeTopologyIDs(workspace.ID, previousTopology, projected)
-		if err != nil {
-			return nil, fmt.Errorf("stabilize pane-admission baseline: %w", err)
-		}
-		if !topologyStructureEqual(projected, previousTopology) ||
-			!samePaneSet(topologyPaneIDs(projected), baselinePanes) {
-			return nil, fmt.Errorf("%w: pane admission existing-pane projection differs from its verified baseline", errStructuralPublicationRefused)
-		}
-		for paneID := range capturedPanes {
-			if baselinePanes[paneID] {
-				continue
-			}
-			pane := workspace.Panes[paneID]
-			if pane == nil || !pane.Proposed() {
-				return nil, fmt.Errorf("%w: pane admission capture added non-proposed pane %s", errStructuralPublicationRefused, paneID)
-			}
-		}
-	}
 	if staleTopologyBase {
 		for paneID := range topologyPaneIDs(attachment.ObservedTopology) {
 			pane := workspace.Panes[paneID]

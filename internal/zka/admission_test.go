@@ -3,6 +3,7 @@ package zka
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -413,4 +414,110 @@ func assertNoFabricatedTabs(t *testing.T, workspace *Workspace) {
 		}
 	}
 	visit(workspace.Topology.Roots)
+}
+
+func TestAdmissionUsesCurrentLayoutWhenAppliedBaselineIsStale(t *testing.T) {
+	d, err := newTestDaemon(t, testRoot(t), quietRunner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := createTestWorkspace(t, d, 3)
+	workspace, primary := readyWorkspaceAttachment(t, d, workspace, "local")
+	original := workspace.SortedPanes()
+	a, b, c := original[0].ID, original[1].ID, original[2].ID
+	allocate := func(id string) *Pane {
+		t.Helper()
+		result, err := testAllocatePane(d, workspace.ID, id, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Pane
+	}
+	replacement, other, proposal := allocate("replacement"), allocate("other"), allocate("proposal")
+	admitEndpoint(t, d, workspace.ID, proposal.ID, primary.Endpoint)
+	publishedTree := kittyTreeForTabs(workspace.ID, [][]string{{a, replacement.ID, other.ID}})
+	published, err := topologyFromKitty(publishedTree, workspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	state := d.state.Workspaces[workspace.ID]
+	state.Panes[b].Phase = PaneRetiring
+	state.Panes[c].Phase = PaneRetiring
+	_, err = installDesiredTopology(state, published, topologyInstallSystem)
+	workspace = state.Clone()
+	d.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mirror, err := d.registerAttachment(workspace.ID, Attachment{
+		ID: "mirror", Node: Host{ID: "mirror"}, Transport: Transport{Kind: "ssh"}, Endpoint: "ssh:mirror",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyMirror := func(target *Workspace, observed []Node, views map[string]RuntimeView) *Workspace {
+		t.Helper()
+		updated, err := d.updateAttachment(attachmentUpdateRequest{
+			Workspace: target.ID, Attachment: mirror.ID, Status: AttachmentReady,
+			TopologyGeneration: target.Topology.Generation, TopologyDigest: target.Topology.Digest,
+			ObservedTopology: observed, Views: views,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := updated.Attachments[mirror.ID]
+		if got.Status != AttachmentReady || got.AppliedTopologyGeneration != target.Topology.Generation ||
+			got.AppliedTopologyDigest != target.Topology.Digest {
+			t.Fatalf("mirror did not verify published topology: %#v", got)
+		}
+		return updated
+	}
+	verifyMirror(workspace, workspace.Topology.Roots, viewsForPanes(a, replacement.ID, other.ID))
+
+	tree := kittyTreeForTabs(workspace.ID, [][]string{{a, replacement.ID, other.ID}, {proposal.ID}})
+	d.kitty.Runner = &fakeRunner{handler: func(_ context.Context, _ string, args ...string) (string, string, error) {
+		return kittyResponse(t, args, tree, workspace)
+	}}
+	d.kitty.Command = "kitten-test"
+	operation := d.endpointTopologyOperation(primary.Endpoint)
+	operation.Lock()
+	defer operation.Unlock()
+	ctx := context.Background()
+	if err := d.reconcileEndpointTopology(ctx, primary.Endpoint); !errors.Is(err, errPaneAdmissionPending) {
+		t.Fatalf("reconcile error = %v, want admission pending", err)
+	}
+	before, err := d.getWorkspace(workspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := before.Attachments[primary.ID]; got.AppliedTopologyGeneration != primary.AppliedTopologyGeneration ||
+		!samePaneSet(topologyPaneIDs(got.ObservedTopology), map[string]bool{a: true, b: true, c: true}) {
+		t.Fatalf("expected the primary to retain its stale baseline: %#v", got)
+	}
+	if err := d.admitPendingPanes(ctx, primary.Endpoint); err != nil {
+		t.Fatal(err)
+	}
+	after, err := d.getWorkspace(workspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Topology.Generation != workspace.Topology.Generation+1 ||
+		!samePaneSet(desiredPaneIDs(after), map[string]bool{a: true, replacement.ID: true, other.ID: true, proposal.ID: true}) {
+		t.Fatalf("admission did not publish the expanded topology: %#v", after.Topology)
+	}
+	if !after.Panes[proposal.ID].Admitted() || !reflect.DeepEqual(after.Panes[proposal.ID].Backend, proposal.Backend) ||
+		after.Attachments[primary.ID].Views[proposal.ID].WindowID != tree[0].Tabs[1].Windows[0].ID {
+		t.Fatal("admission did not preserve the proposal's window and backend")
+	}
+	if got := after.Attachments[mirror.ID]; got.ReconcileStatus != TopologyReconcilePending ||
+		got.ReconcileTargetGeneration != after.Topology.Generation {
+		t.Fatalf("mirror was not queued for the expanded topology: %#v", got)
+	}
+	observed, views, err := observeWorkspaceTopology(ctx, d.kitty, primary.Endpoint, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyMirror(after, observed, views)
 }

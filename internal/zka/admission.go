@@ -151,6 +151,29 @@ func (d *Daemon) admitPendingPanes(ctx context.Context, endpoint string) error {
 	return nil
 }
 
+func validateAdmissionProjection(workspace *Workspace, baseline, captured []Node) error {
+	baselinePanes := topologyPaneIDs(baseline)
+	projected := projectTopologyPanes(captured, baselinePanes)
+	projected, err := stabilizeTopologyIDs(workspace.ID, baseline, projected)
+	if err != nil {
+		return fmt.Errorf("stabilize pane-admission baseline: %w", err)
+	}
+	if !topologyStructureEqual(projected, baseline) ||
+		!samePaneSet(topologyPaneIDs(projected), baselinePanes) {
+		return fmt.Errorf("%w: pane admission existing-pane projection differs from its verified baseline", errStructuralPublicationRefused)
+	}
+	for paneID := range topologyPaneIDs(captured) {
+		if baselinePanes[paneID] {
+			continue
+		}
+		pane := workspace.Panes[paneID]
+		if pane == nil || !pane.Proposed() {
+			return fmt.Errorf("%w: pane admission capture added non-proposed pane %s", errStructuralPublicationRefused, paneID)
+		}
+	}
+	return nil
+}
+
 // recordAdmissionObservation folds one successful Kitty listing into each
 // proposed pane's evidence and reports whether at least one is now tagged and
 // therefore worth capturing for.
