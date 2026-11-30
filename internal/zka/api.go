@@ -270,6 +270,12 @@ func (a API) Seen(ctx context.Context, workspace, pane string) (*Workspace, erro
 	return &out, err
 }
 
+func (a API) paneTransport(ctx context.Context, req paneTransportRequest) (paneTransportStatus, error) {
+	var out paneTransportStatus
+	err := a.client.Call(ctx, "pane_transport", req, &out)
+	return out, err
+}
+
 // RemoteCall is an explicit user request and may initiate SSH authentication.
 // Polling and recovery must use RemoteCallBackground instead.
 func (a API) RemoteCall(ctx context.Context, host, op string, payload, out any) error {

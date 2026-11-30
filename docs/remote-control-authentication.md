@@ -33,8 +33,17 @@ guard and also fails closed. Such configurations still permit explicit
 connections; background recovery may require an alias-specific control path
 without jump-host tokens and a `ProxyJump` directive in SSH configuration.
 
-The policy applies to daemon remote-control connections. Pane SSH channels
-have a separate lifecycle.
+Remote pane channels use the same reuse-only options on every launch.
+The daemon checks the master using `ssh -O check` and shares the result
+across panes on the alias. Existing pane windows wait through transport
+loss and authentication. One waiting pane shows the reconnect command
+per alias per outage. The readiness deadline starts when a pane opens
+its channel over the authenticated transport.
+
+Concurrent explicit requests share an authentication attempt. The
+reconnect command allows up to 60 seconds. Closing the last requesting
+client during authentication cancels the attempt. Waiting panes can
+recover on a later explicit request.
 
 ## Evidence and verification
 

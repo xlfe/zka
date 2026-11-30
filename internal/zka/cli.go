@@ -914,7 +914,13 @@ func runWorkspaceList(args []string, paths Paths, stdout, stderr io.Writer) (int
 	if fs.NArg() != 0 {
 		return 2, fmt.Errorf("workspace list accepts no references")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	timeout := 15 * time.Second
+	if *origin != "" {
+		timeout = 60 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(signalCtx, timeout)
 	defer cancel()
 	api := NewAPI(paths)
 	var workspaces []*Workspace
@@ -1121,6 +1127,13 @@ func runWorkspaceAttach(args []string, paths Paths, move bool, stdout, stderr io
 		return 1, err
 	}
 	if host != "" {
+		status, err := api.paneTransport(ctx, paneTransportRequest{Host: host, Preflight: true})
+		if err != nil {
+			return 1, err
+		}
+		if status.State != "ready" {
+			return 1, fmt.Errorf("SSH transport for %s is %s. %s", host, status.State, status.Notice)
+		}
 		remoteAttachment := attachment
 		remoteAttachment.Endpoint = "ssh:" + node.Name + ":" + attachment.ID
 		if err := api.RemoteCall(ctx, host, "register_attachment", attachmentRequest{Workspace: workspace.ID, Attachment: remoteAttachment}, new(Attachment)); err != nil {
@@ -2681,7 +2694,18 @@ func runRemoteNewPane(args []string, paths Paths, stdin io.Reader, stdout, stder
 	return runRemotePane([]string{"--origin", *host, "--workspace", allocated.Workspace.ID, "--pane", allocated.Pane.ID, "--attachment", *attachment}, paths, stdin, stdout, stderr)
 }
 
+func remotePaneSSHArgs(options []string, host, workspace, pane, attachment string) []string {
+	return append(remoteSSHOptions(options, false), "-tt", "--", host, "exec", "zka", "remote-attach",
+		"--workspace", workspace, "--pane", pane, "--attachment", attachment)
+}
+
 func runRemotePane(args []string, paths Paths, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runRemotePaneWithContext(ctx, args, paths, stdin, stdout, stderr)
+}
+
+func runRemotePaneWithContext(ctx context.Context, args []string, paths Paths, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	fs := newFlagSet("remote-pane", stderr)
 	host := fs.String("origin", "", "origin SSH alias")
 	workspace := fs.String("workspace", "", "workspace id")
@@ -2713,13 +2737,34 @@ func runRemotePane(args []string, paths Paths, stdin io.Reader, stdout, stderr i
 		return 1, fmt.Errorf("mark remote Kitty pane preparing: %w", err)
 	}
 	api := NewAPI(paths)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	backoff := 250 * time.Millisecond
+	lastState := ""
+	var recheck uint64
 	for {
-		sshArgs := append([]string(nil), cfg.SSH.Options...)
-		sshArgs = append(sshArgs, "-tt", "--", *host, "exec", "zka", "remote-attach",
-			"--workspace", *workspace, "--pane", *pane, "--attachment", *attachment)
+		statusCtx, statusCancel := context.WithTimeout(ctx, 2*time.Second)
+		status, transportErr := api.paneTransport(statusCtx, paneTransportRequest{Host: *host, After: recheck})
+		statusCancel()
+		recheck = 0
+		if transportErr != nil {
+			status.State = "disconnected"
+		}
+		if status.Notice != "" {
+			fmt.Fprintln(stderr, status.Notice)
+		}
+		if status.State != "ready" {
+			if status.State != lastState {
+				fmt.Fprintf(stderr, "Waiting for SSH transport to %s (%s).\n", *host, status.State)
+				lastState = status.State
+			}
+			select {
+			case <-ctx.Done():
+				return 130, nil
+			case <-time.After(time.Second):
+				continue
+			}
+		}
+		lastState = ""
+		sshArgs := remotePaneSSHArgs(cfg.SSH.Options, *host, *workspace, *pane, *attachment)
 		cmd := exec.CommandContext(ctx, cfg.SSH.Command, sshArgs...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 		if err := cmd.Start(); err != nil {
@@ -2731,11 +2776,16 @@ func runRemotePane(args []string, paths Paths, stdin io.Reader, stdout, stderr i
 		runErr, exited, readyErr := waitForRemotePaneReady(readyCtx, api, *host, *workspace, *attachment, *pane, done)
 		readyCancel()
 		if readyErr != nil {
-			_ = cmd.Process.Kill()
 			if !exited {
-				runErr = <-done
+				_ = cmd.Process.Kill()
+				<-done
 			}
-			return 1, fmt.Errorf("wait for remote zmx attachment readiness: %w", readyErr)
+			if ctx.Err() != nil {
+				return 130, nil
+			}
+			fmt.Fprintf(stderr, "Remote pane readiness failed: %v\n", readyErr)
+			recheck = status.Probe
+			exited = true
 		}
 		if !exited {
 			markCtx, markCancel := context.WithTimeout(ctx, 2*time.Second)
@@ -2777,15 +2827,16 @@ func runRemotePane(args []string, paths Paths, stdin io.Reader, stdout, stderr i
 			markCancel()
 		}
 		code := processExitCode(runErr)
-		if runErr == nil {
+		if runErr == nil && readyErr == nil {
 			return 0, nil
 		}
 		if ctx.Err() != nil {
 			return 130, nil
 		}
-		if code != 255 {
+		if code != 255 && readyErr == nil {
 			return code, nil
 		}
+		recheck = status.Probe
 		select {
 		case <-ctx.Done():
 			return 130, nil

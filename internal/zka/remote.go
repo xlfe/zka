@@ -58,6 +58,7 @@ type RemoteManager struct {
 	clients          map[string]*remoteClient
 	terminalFailures map[string]credentialTransportView
 	closed           bool
+	paneTransports   sync.Map
 }
 
 func (m *RemoteManager) credentialTransportStatus() credentialTransportView {
@@ -145,40 +146,75 @@ func (m *RemoteManager) Close() {
 	m.mu.Unlock()
 }
 
-func (m *RemoteManager) client(host string, allowAuthentication bool) (*remoteClient, error) {
+func (m *RemoteManager) client(ctx context.Context, host string, allowAuthentication bool) (*remoteClient, error) {
 	if err := validateSSHHost(host); err != nil {
 		return nil, err
 	}
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil, context.Canceled
-	}
-	if client := m.clients[host]; client != nil {
-		client.mu.Lock()
-		if allowAuthentication && client.terminal != nil && client.activeCalls == 0 {
-			delete(m.clients, host)
-			client.mu.Unlock()
-			client.stop()
-		} else {
-			client.activeCalls++
-			client.mu.Unlock()
-			m.mu.Unlock()
-			return client, nil
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-	}
-	if failure, ok := m.terminalFailures[host]; ok && !allowAuthentication {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, context.Canceled
+		}
+		if existing := m.clients[host]; existing != nil {
+			existing.mu.Lock()
+			replace := allowAuthentication && !existing.connected &&
+				(existing.terminal != nil || !existing.allowAuthentication || existing.everConnected)
+			if !replace && !existing.stopping {
+				if allowAuthentication {
+					existing.explicitCalls++
+				}
+				existing.mu.Unlock()
+				m.mu.Unlock()
+				return existing, nil
+			}
+			existing.stopping = true
+			existing.mu.Unlock()
+			m.mu.Unlock()
+			existing.stop()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-existing.done:
+			}
+			m.removeStoppedClient(existing)
+			continue
+		}
+		if failure, ok := m.terminalFailures[host]; ok && !allowAuthentication {
+			m.mu.Unlock()
+			return nil, errors.New(failure.LastError)
+		}
+		delete(m.terminalFailures, host)
+		client := newRemoteClient(m, host)
+		client.allowAuthentication = allowAuthentication
+		if allowAuthentication {
+			client.explicitCalls = 1
+		}
+		m.clients[host] = client
 		m.mu.Unlock()
-		return nil, errors.New(failure.LastError)
+		if !m.daemon.startWorker(func(ctx context.Context) { defer close(client.done); client.supervise(ctx) }) {
+			close(client.done)
+		}
+		return client, nil
 	}
-	delete(m.terminalFailures, host)
-	client := newRemoteClient(m, host)
-	client.allowAuthentication = allowAuthentication
-	client.activeCalls = 1
-	m.clients[host] = client
-	m.mu.Unlock()
-	m.daemon.startWorker(func(ctx context.Context) { client.supervise(ctx) })
-	return client, nil
+}
+
+func (m *RemoteManager) removeStoppedClient(client *remoteClient) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.clients[client.host] == client {
+		client.mu.Lock()
+		if client.terminal != nil {
+			m.terminalFailures[client.host] = credentialTransportView{
+				State: remoteFailureState(client.terminal), LastError: client.terminal.Error(),
+			}
+		}
+		client.mu.Unlock()
+		delete(m.clients, client.host)
+	}
 }
 
 func (m *RemoteManager) Call(ctx context.Context, host, op string, payload any) (result json.RawMessage, resultErr error) {
@@ -195,11 +231,13 @@ func (m *RemoteManager) call(ctx context.Context, host, op string, payload any, 
 	if err != nil {
 		return nil, fmt.Errorf("encode remote request: %w", err)
 	}
-	client, err := m.client(host, allowAuthentication)
+	client, err := m.client(ctx, host, allowAuthentication)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { m.releaseClient(host, client, resultErr) }()
+	if allowAuthentication {
+		defer func() { m.releaseExplicitClient(client, resultErr) }()
+	}
 	for {
 		result, callErr := client.call(ctx, op, raw)
 		if !errors.Is(callErr, errRemoteDisconnected) {
@@ -216,27 +254,25 @@ func (m *RemoteManager) call(ctx context.Context, host, op string, payload any, 
 	}
 }
 
-func (m *RemoteManager) releaseClient(host string, client *remoteClient, callErr error) {
+func (m *RemoteManager) releaseExplicitClient(client *remoteClient, callErr error) {
 	m.mu.Lock()
 	client.mu.Lock()
-	client.activeCalls--
-	terminalFailure := client.terminal != nil && callErr != nil &&
-		(errors.Is(callErr, client.terminal) || callErr.Error() == client.terminal.Error())
-	abandonInitial := client.activeCalls == 0 && !client.everConnected &&
+	client.explicitCalls--
+
+	abandonInitial := m.clients[client.host] == client && client.allowAuthentication && client.explicitCalls == 0 &&
+		!client.everConnected && !client.stopping &&
 		(errors.Is(callErr, context.Canceled) || errors.Is(callErr, context.DeadlineExceeded))
-	if m.clients[host] == client && client.activeCalls == 0 && (terminalFailure || abandonInitial) {
-		if terminalFailure {
-			m.terminalFailures[host] = credentialTransportView{State: remoteFailureState(client.terminal), LastError: client.terminal.Error()}
-		} else {
-			failure := remoteAuthenticationRequired(host, callErr)
-			m.terminalFailures[host] = credentialTransportView{State: "authentication_required", LastError: failure.Error()}
-		}
-		delete(m.clients, host)
+	if abandonInitial {
+		client.stopping = true
+		client.terminal = remoteAuthenticationRequired(client.host, callErr)
+		client.signalStateLocked()
 	}
 	client.mu.Unlock()
 	m.mu.Unlock()
 	if abandonInitial {
 		client.stop()
+		<-client.done
+		m.removeStoppedClient(client)
 	}
 }
 
@@ -383,7 +419,10 @@ type remoteClient struct {
 	credentialError     string
 	everConnected       bool
 	allowAuthentication bool
-	activeCalls         int
+	explicitCalls       int
+	stopping            bool
+	done                chan struct{}
+	cancel              context.CancelFunc
 	terminal            error
 	lastFailure         error
 	retryAttempts       int
@@ -396,13 +435,16 @@ type remoteClient struct {
 }
 
 func newRemoteClient(manager *RemoteManager, host string) *remoteClient {
-	return &remoteClient{manager: manager, host: host, stateCh: make(chan struct{}), pending: map[string]chan remoteEnvelope{}, stopCh: make(chan struct{})}
+	return &remoteClient{manager: manager, host: host, stateCh: make(chan struct{}), pending: map[string]chan remoteEnvelope{}, stopCh: make(chan struct{}), done: make(chan struct{})}
 }
 
 func (c *remoteClient) stop() {
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
 		c.mu.Lock()
+		if c.cancel != nil {
+			c.cancel()
+		}
 		if c.process != nil && c.process.Process != nil {
 			_ = c.process.Process.Kill()
 		}
@@ -416,6 +458,11 @@ func (c *remoteClient) signalStateLocked() {
 }
 
 func (c *remoteClient) supervise(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.mu.Lock()
+	c.cancel = cancel
+	c.mu.Unlock()
 	backoff := 250 * time.Millisecond
 	allowAuthentication := c.allowAuthentication
 	for {
@@ -577,14 +624,7 @@ func remoteSSHAuthenticationFailure(stderr string) bool {
 }
 
 func (c *remoteClient) startSSH(ctx context.Context, allowAuthentication bool) (*exec.Cmd, io.WriteCloser, io.ReadCloser, *boundedTailBuffer, error) {
-	var args []string
-	if !allowAuthentication {
-		// OpenSSH tries ControlPath before ProxyCommand. Fail closed if the
-		// master is absent (or disappears), including for ProxyJump hosts.
-		// These must precede user options: SSH uses the first value supplied.
-		args = append(args, "-o", "ControlMaster=no", "-o", "ProxyCommand=false")
-	}
-	args = append(args, c.manager.daemon.config.SSH.Options...)
+	args := remoteSSHOptions(c.manager.daemon.config.SSH.Options, allowAuthentication)
 	args = append(args, "-T", "--", c.host, "exec", "zka", "remote-control")
 	cmd := exec.CommandContext(ctx, c.manager.daemon.config.SSH.Command, args...)
 	stderr := &boundedTailBuffer{}
@@ -660,6 +700,10 @@ func (c *remoteClient) readLoop(ctx context.Context, input io.Reader) {
 				return
 			}
 			c.mu.Lock()
+			if c.stopping {
+				c.mu.Unlock()
+				return
+			}
 			c.connected = true
 			c.credentialReady = false
 			c.credentialError = "credential provider identity handshake is pending"

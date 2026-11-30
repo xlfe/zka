@@ -427,6 +427,18 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 	if operationNeedsLocalPeer(req.Op) {
 		callCtx = contextWithLocalPeer(callCtx, conn)
 	}
+	if req.Op == "remote_call" {
+		var remote remoteDaemonRequest
+		if json.Unmarshal(req.Payload, &remote) == nil && remote.AllowAuthentication {
+			// Explicit SSH authentication belongs to the callers still waiting
+			// on this socket. EOF cancels their request immediately.
+			go func() {
+				var unused [1]byte
+				_, _ = conn.Read(unused[:])
+				cancel()
+			}()
+		}
+	}
 	data, err := d.dispatch(callCtx, req.Op, req.Payload)
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	d.writeResponse(conn, data, err)
@@ -886,6 +898,12 @@ func (d *Daemon) dispatch(ctx context.Context, op string, raw json.RawMessage) (
 			return nil, err
 		}
 		return d.markSeen(req.Workspace, req.Pane)
+	case "pane_transport":
+		var req paneTransportRequest
+		if err := decodePayload(raw, &req); err != nil {
+			return nil, err
+		}
+		return d.remotes.paneTransport(ctx, req)
 	case "remote_call":
 		var req remoteDaemonRequest
 		if err := decodePayload(raw, &req); err != nil {

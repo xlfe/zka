@@ -23,6 +23,18 @@ const (
 func TestMain(m *testing.M) {
 	// SSH options precede the test selection flags. Dispatch helpers before
 	// testing parses argv so they see the real SSH argument ordering.
+	if path := os.Getenv("ZKA_TEST_KITTY_LOG"); path != "" && len(os.Args) > 2 && os.Args[1] == "@" {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			os.Exit(3)
+		}
+		_, _ = fmt.Fprintln(file, os.Args[len(os.Args)-2], os.Args[len(os.Args)-1])
+		_ = file.Close()
+		os.Exit(0)
+	}
+	if os.Getenv("GO_WANT_ZKA_SSH_HELPER") == "authentication" {
+		runAuthenticationSSHHelper()
+	}
 	if len(os.Args) > 1 && os.Args[len(os.Args)-1] == "remote-control" {
 		if os.Getenv("GO_WANT_ZKA_SSH_HELPER") != "" {
 			TestZKASSHHelperProcess(nil)

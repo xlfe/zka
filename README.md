@@ -1241,9 +1241,8 @@ same bounded SSH connection diagnostics.
 <details>
 <summary><strong>Reuse SSH authentication across panes</strong></summary>
 
-The control connection and remote panes are separate SSH sessions. OpenSSH
-multiplexing carries them as independent channels over one authenticated network
-connection:
+Remote panes require OpenSSH multiplexing. The control connection and each
+pane use independent channels over one authenticated network connection:
 
 ```nix
 services.zka.ssh.extraOptions = [
@@ -1259,8 +1258,12 @@ above. The first connection becomes the master; later control and pane sessions
 reuse it without another key or hardware-token operation. `%C` keeps each
 destination's socket name short and unique.
 
-A connection failure interrupts all multiplexed channels together. zka's
-control and pane reconnect paths then reattach them to the same zmx sessions.
+A connection failure interrupts all multiplexed channels together. ZKA keeps
+existing pane windows open while waiting for a reusable SSH master. If the
+master is gone, run `zka workspace list --origin HOST` to reconnect explicitly.
+Waiting panes then reattach to the same zmx sessions over the shared master.
+If an explicit connection succeeds but panes still cannot reuse it, check the
+effective control socket and proxy options for that alias.
 
 </details>
 
