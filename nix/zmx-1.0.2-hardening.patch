@@ -82,7 +82,7 @@
          const log_fd = if (log.log_system.file) |f| f.handle else -1;
 
          var keep_fds_open = [_]i32{ server_sock_fd, dir.handle, log_fd };
-@@ -1555,29 +1565,23 @@
+@@ -1555,29 +1565,24 @@
      try std.testing.expectEqualStrings("/tmp/zmx-test/socket", &socket_path);
  }
 
@@ -96,7 +96,8 @@
      var stream = term.vtStream();
      defer stream.deinit();
 
-+    const wide_line = ("x" ** 500) ++ "\r\n";
++    const wide_fill: [500]u8 = @splat('x');
++    const wide_line = wide_fill ++ "\r\n";
      stream.nextSlice("first line\r\n");
 -    for (1..cfg.max_scrollback_lines) |_| stream.nextSlice("more output\r\n");
 +    for (0..cfg.max_scrollback_lines - 100) |_| stream.nextSlice(wide_line);
