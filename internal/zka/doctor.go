@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +43,11 @@ func runDoctor(args []string, paths Paths, stdout, stderr io.Writer) (int, error
 		return writeDoctorResult(checks, *jsonOut, stdout)
 	}
 	checks = append(checks, credentialsConfigDoctorCheck(cfg))
+	_, namespaceErr := zmxNamespace(cfg.ZMX.SocketDir)
+	checks = append(checks, doctorCheck{
+		Name: "zmx-socket-dir", OK: namespaceErr == nil,
+		Detail: doctorDetail(namespaceErr, cfg.ZMX.SocketDir),
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	api := NewAPI(paths)
@@ -51,6 +57,22 @@ func runDoctor(args []string, paths Paths, stdout, stderr io.Writer) (int, error
 		daemonDetail += "; node=" + node.ID
 	}
 	checks = append(checks, doctorCheck{Name: "daemon", OK: err == nil, Detail: doctorDetail(err, daemonDetail)})
+	if err == nil && namespaceErr == nil {
+		listedBefore := time.Now()
+		workspaces, inventoryErr := api.Workspaces(ctx)
+		detail := "no mass-absence deferral"
+		if inventoryErr == nil {
+			inventory, listErr := listZMXSessions(ctx, ExecRunner{}, cfg)
+			inventoryErr = listErr
+			if inventoryErr == nil {
+				established, absent := inventory.countAbsent(slices.Values(workspaces), listedBefore)
+				if zmxAbsenceDeferred(established, absent) {
+					inventoryErr = fmt.Errorf("reconciliation deferred: %d of %d established backends absent in %q", absent, established, cfg.ZMX.SocketDir)
+				}
+			}
+		}
+		checks = append(checks, doctorCheck{Name: "zmx-reconciliation", OK: inventoryErr == nil, Detail: doctorDetail(inventoryErr, detail)})
+	}
 	checks = append(checks, hookRelayDoctorCheck(paths))
 	stateErr := NewStore(paths).Ensure()
 	checks = append(checks, doctorCheck{Name: "state-dir", OK: stateErr == nil, Detail: doctorDetail(stateErr, paths.StateDir)})

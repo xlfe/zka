@@ -134,6 +134,7 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           credentialBundlesModule = {
+            services.zka.zmx.socketDir = "/run/user/1000/zmx";
             services.zka.credentials = {
               defaultBundle = "work";
               bundles.work = {
@@ -218,6 +219,7 @@
           package = self.packages.${system}.zka;
           module = pkgs.runCommand "zka-module-check" {
             execStart = service.serviceConfig.ExecStart;
+            execStartPre = service.serviceConfig.ExecStartPre;
             runtimeConfig = service.environment.ZKA_CONFIG;
             readme = ./README.md;
             inherit releaseVersion;
@@ -227,6 +229,8 @@
             disabledClaudePresent = toString disabledClaudePresent;
           } ''
             test -n "$execStart"
+            test -x "$execStartPre"
+            grep -q '"socket_dir": *"/run/user/1000/zmx"' "$runtimeConfig"
             grep -q '"fish"' "$runtimeConfig"
             grep -q 'ServerAliveInterval=5' "$runtimeConfig"
             grep -q 'IdentitiesOnly=yes' "$runtimeConfig"

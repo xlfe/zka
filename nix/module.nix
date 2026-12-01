@@ -560,6 +560,10 @@ in
     {
       assertions = [
         {
+          assertion = lib.hasPrefix "/" cfg.zmx.socketDir;
+          message = "services.zka.zmx.socketDir must be a non-empty absolute path, such as /run/user/1000/zmx.";
+        }
+        {
           assertion = !cfg.codex.enableManagedHooks || lib.all (path: !(lib.hasAttrByPath path cfg.codex.extraRequirements)) reservedRequirementPaths;
           message = "services.zka.codex.extraRequirements must not override zka-managed hook keys";
         }
@@ -603,6 +607,12 @@ in
         path = servicePath;
         environment.ZKA_CONFIG = runtimeConfig;
         serviceConfig = {
+          ExecStartPre = "${pkgs.writeShellScript "zka-prepare-zmx-socket-dir" ''
+            dir=${lib.escapeShellArg cfg.zmx.socketDir}
+            if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+              ${pkgs.coreutils}/bin/mkdir -m 0700 -- "$dir"
+            fi
+          ''}";
           ExecStart = "${cfg.package}/bin/zka daemon";
           Restart = "on-failure";
           RestartSec = 1;

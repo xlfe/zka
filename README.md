@@ -1462,14 +1462,21 @@ with zmx.
 
 Set `services.zka.zmx.socketDir` to the absolute path of the managed zmx
 socket directory. For a standalone configuration, set `zmx.socket_dir`.
-Before launching zka, provision the directory with mode `0700` and ownership
-by the account running zkad and its pane clients. For an existing installation,
-use the path already holding its sessions. The NixOS module makes the same
-configuration available to SSH commands through `/etc/zka/config.json`.
+Use the path already holding the account's sessions. For example, for UID
+1000 set `services.zka.zmx.socketDir = "/run/user/1000/zmx";`. Check the
+existing directory with `stat -c '%a %U' /run/user/1000/zmx`. If it belongs to
+the right account but has mode `0750`, have that account run
+`chmod 0700 /run/user/1000/zmx` before switching. The NixOS user service
+creates a missing directory with mode `0700` at startup, including after a
+reboot. Its parent must already exist. Standalone installations must create
+the directory themselves. Run `zka doctor` to check it. The NixOS module
+makes the same configuration available to SSH commands through
+`/etc/zka/config.json`.
 
 Managed zmx processes receive `ZMX_DIR` from this setting. Logs go under
 `<socket_dir>/logs` and are lost on reboot if that directory is on runtime
-tmpfs. If automatic reconciliation reports that all established backends or
+tmpfs. Zka keeps zmx’s Ctrl+\ detach shortcut enabled. An inherited
+`ZMX_NO_DETACH_KEY` setting does not change managed panes. If automatic reconciliation reports that all established backends or
 three or more backends disappeared, verify the namespace and session inventory
 before explicitly cleaning up affected workspaces.
 

@@ -3,6 +3,7 @@ package zka
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -534,22 +535,8 @@ func (d *Daemon) reconcileBackends(ctx context.Context, workspaceRef string) (ba
 	}
 
 	d.mu.Lock()
-	establishedCount, absentCount := 0, 0
-	for _, workspace := range d.state.Workspaces {
-		if workspace.RemoteHost != "" || workspace.DeletionPending {
-			continue
-		}
-		for _, pane := range workspace.Panes {
-			if !pane.BackendCreated || pane.BackendDead || pane.Retiring() || pane.Proposed() || !pane.UpdatedAt.Before(listedBefore) {
-				continue
-			}
-			establishedCount++
-			if active.status(pane.Backend.Ref) == zmxGone {
-				absentCount++
-			}
-		}
-	}
-	blockAbsence := absentCount >= 3 || (absentCount > 0 && absentCount == establishedCount)
+	establishedCount, absentCount := active.countAbsent(maps.Values(d.state.Workspaces), listedBefore)
+	blockAbsence := zmxAbsenceDeferred(establishedCount, absentCount)
 	if blockAbsence {
 		d.logger.Printf("zmx reconciliation deferred in %q: %d of %d established backends absent", active.dir, absentCount, establishedCount)
 	}

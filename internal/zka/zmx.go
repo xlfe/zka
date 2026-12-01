@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,4 +131,27 @@ func zmxSessionExists(ctx context.Context, cfg Config, name string) (bool, error
 	default:
 		return false, fmt.Errorf("zmx session %q is unreachable; retry once the backend responds", name)
 	}
+}
+
+func (active zmxInventory) countAbsent(workspaces iter.Seq[*Workspace], listedBefore time.Time) (int, int) {
+	establishedCount, absentCount := 0, 0
+	for workspace := range workspaces {
+		if workspace.RemoteHost != "" || workspace.DeletionPending {
+			continue
+		}
+		for _, pane := range workspace.Panes {
+			if !pane.BackendCreated || pane.BackendDead || pane.Retiring() || pane.Proposed() || !pane.UpdatedAt.Before(listedBefore) {
+				continue
+			}
+			establishedCount++
+			if active.status(pane.Backend.Ref) == zmxGone {
+				absentCount++
+			}
+		}
+	}
+	return establishedCount, absentCount
+}
+
+func zmxAbsenceDeferred(established, absent int) bool {
+	return absent >= 3 || (absent > 0 && absent == established)
 }
