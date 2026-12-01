@@ -57,7 +57,7 @@
             pname = "zka";
             version = releaseVersion;
             src = ./.;
-            vendorHash = "sha256-rf+/xKWBQnZ+CWuECCoeTR/64aQBRvzUHK5XN22zhoc=";
+            vendorHash = "sha256-C32mt1ja01U5qjdM860kwvxt5snXLEeS1JMAMlHOBrk=";
             subPackages = [
               "cmd/zka"
               "cmd/zka-launch"
@@ -103,7 +103,7 @@
             pname = "zka-headless";
             version = releaseVersion;
             src = ./.;
-            vendorHash = "sha256-rf+/xKWBQnZ+CWuECCoeTR/64aQBRvzUHK5XN22zhoc=";
+            vendorHash = "sha256-C32mt1ja01U5qjdM860kwvxt5snXLEeS1JMAMlHOBrk=";
             subPackages = [ "cmd/zka" ];
             env.CGO_ENABLED = 0;
             ldflags = [ "-s" "-w" ];
