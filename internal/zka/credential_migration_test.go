@@ -36,7 +36,7 @@ func (r *credentialMigrationRunner) Run(_ context.Context, name string, args ...
 			}
 		}
 		return strings.Join(sessions, "\n"), "", nil
-	case len(args) == 3 && args[0] == "kill" && args[2] == "--force":
+	case len(args) == 2 && args[0] == "kill":
 		if r.killErr != nil {
 			return "", r.killErr.Error(), r.killErr
 		}
@@ -47,7 +47,10 @@ func (r *credentialMigrationRunner) Run(_ context.Context, name string, args ...
 	}
 }
 
-func (r *credentialMigrationRunner) RunConfigured(_ context.Context, name string, args []string, options commandOptions) (string, string, error) {
+func (r *credentialMigrationRunner) RunConfigured(ctx context.Context, name string, args []string, options commandOptions) (string, string, error) {
+	if len(args) == 0 || args[0] != "run" {
+		return r.Run(ctx, name, args...)
+	}
 	r.mu.Lock()
 	r.calls = append(r.calls, runnerCall{Name: name, Args: append([]string(nil), args...)})
 	r.environment = append([]string(nil), options.Environment...)
@@ -144,7 +147,7 @@ func TestVersionZeroPaneRecreationRetainsExplicitAttachmentClaim(t *testing.T) {
 	if got := testEnvironmentValue(runner.environment, "ZKA_CREDENTIAL_ENVIRONMENT_VERSION"); got != "5" {
 		t.Fatalf("replacement credential version = %q", got)
 	}
-	if !migrationRunnerCalled(runner.calls, "kill", pane.Backend.Ref, "--force") ||
+	if !migrationRunnerCalled(runner.calls, "kill", pane.Backend.Ref) ||
 		!migrationRunnerCalled(runner.calls, "run", pane.Backend.Ref, "-d", "zka", "pane-host") {
 		t.Fatalf("migration calls = %#v", runner.calls)
 	}
@@ -171,7 +174,7 @@ func TestVersionZeroPaneMigrationDoesNotStopUnclaimedWorkspaceWithoutDefault(t *
 	if !result.BackendCreated || result.BackendDead || !strings.Contains(result.CredentialMigrationError, "explicit attachment-backed") {
 		t.Fatalf("blocked migration pane = %#v", result)
 	}
-	if migrationRunnerCalled(runner.calls, "kill", pane.Backend.Ref, "--force") {
+	if migrationRunnerCalled(runner.calls, "kill", pane.Backend.Ref) {
 		t.Fatalf("unclaimed migration stopped the original backend: %#v", runner.calls)
 	}
 }
@@ -206,7 +209,7 @@ func TestVersionZeroPaneMigrationDoesNotStopWhenRemoteProviderIsUnavailable(t *t
 	if !result.BackendCreated || result.BackendDead || !strings.Contains(result.CredentialMigrationError, "binding generation") {
 		t.Fatalf("unavailable-provider migration pane = %#v", result)
 	}
-	if migrationRunnerCalled(runner.calls, "kill", pane.Backend.Ref, "--force") {
+	if migrationRunnerCalled(runner.calls, "kill", pane.Backend.Ref) {
 		t.Fatalf("unavailable provider migration stopped the original backend: %#v", runner.calls)
 	}
 }

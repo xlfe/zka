@@ -217,7 +217,7 @@ func (d *Daemon) credentialMigrationCandidates() []credentialMigrationCandidate 
 func (d *Daemon) checkDetachedZMXRun(ctx context.Context) error {
 	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	stdout, stderr, err := d.runner.Run(callCtx, d.config.ZMX.Command, "help")
+	stdout, stderr, err := runZMX(callCtx, d.runner, d.config, "help")
 	if err != nil {
 		return fmt.Errorf("verify detached zmx migration support: %w", err)
 	}
@@ -229,17 +229,21 @@ func (d *Daemon) checkDetachedZMXRun(ctx context.Context) error {
 }
 
 func (d *Daemon) migrateCredentialPane(ctx context.Context, candidate credentialMigrationCandidate) (bool, error) {
-	active, err := listZMXSessions(ctx, d.runner, d.config.ZMX.Command)
+	active, err := listZMXSessions(ctx, d.runner, d.config)
 	if err != nil {
 		return false, fmt.Errorf("list zmx sessions before migrating pane %s: %w", candidate.pane.ID, err)
 	}
-	backendStopped := !active[candidate.pane.Backend.Ref]
+	status := active.status(candidate.pane.Backend.Ref)
+	if status == zmxUnknown {
+		return false, fmt.Errorf("zmx backend %q is unreachable", candidate.pane.Backend.Ref)
+	}
+	backendStopped := status == zmxGone
 	if err := d.markPaneCredentialMigration(candidate.workspaceID, candidate.pane.ID, credentialMigrationPending); err != nil {
 		return backendStopped, err
 	}
-	if active[candidate.pane.Backend.Ref] {
+	if status == zmxAlive {
 		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, stderr, killErr := d.runner.Run(callCtx, d.config.ZMX.Command, "kill", candidate.pane.Backend.Ref, "--force")
+		_, stderr, killErr := runZMX(callCtx, d.runner, d.config, "kill", candidate.pane.Backend.Ref)
 		cancel()
 		if killErr != nil {
 			detail := strings.TrimSpace(stderr)
@@ -248,16 +252,23 @@ func (d *Daemon) migrateCredentialPane(ctx context.Context, candidate credential
 			}
 			return false, fmt.Errorf("stop route-unsafe zmx backend %s: %s", candidate.pane.Backend.Ref, detail)
 		}
-		backendStopped = true
-		active, err = listZMXSessions(ctx, d.runner, d.config.ZMX.Command)
+		beforeKill := active
+		active, err = listZMXSessions(ctx, d.runner, d.config)
+		if err == nil {
+			err = beforeKill.checkNamespace()
+		}
 		if err != nil {
 			return backendStopped, fmt.Errorf("confirm route-unsafe zmx backend stopped: %w", err)
 		}
-		if active[candidate.pane.Backend.Ref] {
+		if active.status(candidate.pane.Backend.Ref) != zmxGone {
 			return false, fmt.Errorf("route-unsafe zmx backend %s is still running", candidate.pane.Backend.Ref)
 		}
+		backendStopped = true
 	}
 
+	if err := active.checkNamespace(); err != nil {
+		return backendStopped, err
+	}
 	if err := d.preparePaneCredentialMigrationRestart(candidate.workspaceID, candidate.pane.ID); err != nil {
 		return backendStopped, err
 	}
@@ -269,7 +280,7 @@ func (d *Daemon) migrateCredentialPane(ctx context.Context, candidate credential
 		directory = candidate.pane.CWD
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	_, stderr, runErr := runConfiguredCommand(callCtx, d.runner, d.config.ZMX.Command, args, environment, directory)
+	_, stderr, runErr := runConfiguredCommand(callCtx, d.runner, d.config.ZMX.Command, args, zmxEnvironment(environment, d.config.ZMX.SocketDir), directory)
 	cancel()
 	if runErr != nil {
 		detail := strings.TrimSpace(stderr)

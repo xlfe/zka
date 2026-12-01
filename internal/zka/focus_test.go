@@ -55,7 +55,19 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	if os.Getenv("ZKA_ZMX_SOCKET_DIR") != "" {
+		os.Exit(m.Run())
+	}
+	dir, err := os.MkdirTemp("/tmp", "zka-zmx-")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("ZKA_ZMX_SOCKET_DIR", dir); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 func TestFocusSwayWindowUsesKittyProcessID(t *testing.T) {

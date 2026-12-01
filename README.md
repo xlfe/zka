@@ -1458,6 +1458,21 @@ sessions but does not kill old zmx sessions or signal existing Kitty processes.
 Those zmx sessions remain as unmanaged orphans that can be inspected or removed
 with zmx.
 
+## zmx socket directory
+
+Set `services.zka.zmx.socketDir` to the absolute path of the managed zmx
+socket directory. For a standalone configuration, set `zmx.socket_dir`.
+Before launching zka, provision the directory with mode `0700` and ownership
+by the account running zkad and its pane clients. For an existing installation,
+use the path already holding its sessions. The NixOS module makes the same
+configuration available to SSH commands through `/etc/zka/config.json`.
+
+Managed zmx processes receive `ZMX_DIR` from this setting. Logs go under
+`<socket_dir>/logs` and are lost on reboot if that directory is on runtime
+tmpfs. If automatic reconciliation reports that all established backends or
+three or more backends disappeared, verify the namespace and session inventory
+before explicitly cleaning up affected workspaces.
+
 ## Development
 
 The flake supports `x86_64-linux` and `aarch64-linux`. Build the binaries and run

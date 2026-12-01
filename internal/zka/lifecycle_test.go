@@ -71,6 +71,10 @@ func (r *lifecycleRunner) Run(_ context.Context, name string, args ...string) (s
 	return "", "", nil
 }
 
+func (r *lifecycleRunner) RunConfigured(ctx context.Context, name string, args []string, _ commandOptions) (string, string, error) {
+	return r.Run(ctx, name, args...)
+}
+
 func manifestForPanes(workspace *Workspace, paneIDs ...string) Manifest {
 	children := make([]Node, 0, len(paneIDs))
 	var session strings.Builder
@@ -151,7 +155,7 @@ func TestBackendReconcileKeepsPartialWorkspaceAndMarksDeadPane(t *testing.T) {
 	}
 }
 
-func TestBackendReconcileDeletesWorkspaceWhenAllBackendsAreDead(t *testing.T) {
+func TestBackendReconcilePreservesWorkspaceWhenAllBackendsAreAbsent(t *testing.T) {
 	runner := newLifecycleRunner()
 	d, err := newTestDaemon(t, testRoot(t), runner)
 	if err != nil {
@@ -170,14 +174,39 @@ func TestBackendReconcileDeletesWorkspaceWhenAllBackendsAreDead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Deleted) != 1 || result.Deleted[0] != workspace.ID {
+	if len(result.Deleted) != 0 || len(result.Marked) != 0 {
 		t.Fatalf("reconcile result = %#v", result)
 	}
-	if _, err := d.getWorkspace(workspace.ID); err == nil {
-		t.Fatal("all-dead workspace remained in daemon state")
+	if _, err := d.getWorkspace(workspace.ID); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(d.paths.GeneratedDir, workspace.ID)); !os.IsNotExist(err) {
-		t.Fatalf("generated workspace directory still exists: %v", err)
+}
+
+func TestBackendReconcileDefersThresholdEvenWithOneAlive(t *testing.T) {
+	runner := newLifecycleRunner()
+	d, err := newTestDaemon(t, testRoot(t), runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := createTestWorkspace(t, d, 4)
+	for _, pane := range workspace.SortedPanes() {
+		if _, err := d.applyEvent(context.Background(), Event{
+			WorkspaceID: workspace.ID, PaneID: pane.ID, Kind: "process_started", Source: "test", PID: 42,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runner.setSession(workspace.SortedPanes()[0].Backend.Ref, true)
+	result, err := d.reconcileBackends(context.Background(), workspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Deleted) != 0 || len(result.Marked) != 0 {
+		t.Fatalf("reconcile result = %#v", result)
+	}
+	if _, err := d.getWorkspace(workspace.ID); err != nil {
+		t.Fatal(err)
 	}
 }
 

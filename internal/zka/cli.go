@@ -1,7 +1,6 @@
 package zka
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2137,7 +2136,7 @@ func paneBackendCommand(cfg Config, prepared preparePaneResponse, environment []
 		args = append(args, prepared.Workspace.Shell...)
 	}
 	cmd := exec.Command(cfg.ZMX.Command, args...)
-	cmd.Env = environment
+	cmd.Env = zmxEnvironment(environment, cfg.ZMX.SocketDir)
 	// exec fails the whole launch when Dir does not exist, so a directory that
 	// has since been removed must become "no directory" rather than a dead pane.
 	if prepared.Create && usableDirectory(prepared.Pane.CWD) {
@@ -2220,7 +2219,7 @@ func runPane(args []string, paths Paths, stdin io.Reader, stdout, stderr io.Writ
 			return runLocalDeadPane(api, kitty, endpoint, windowID, prepared.Workspace, prepared.Pane,
 				paneBackendError(prepared.Pane), stdin, stdout)
 		}
-		exists, err := zmxSessionExists(context.Background(), cfg.ZMX.Command, prepared.Pane.Backend.Ref)
+		exists, err := zmxSessionExists(context.Background(), cfg, prepared.Pane.Backend.Ref)
 		if err != nil {
 			return 1, fmt.Errorf("query zmx sessions: %w", err)
 		}
@@ -2228,6 +2227,9 @@ func runPane(args []string, paths Paths, stdin io.Reader, stdout, stderr io.Writ
 			return runLocalDeadPane(api, kitty, endpoint, windowID, prepared.Workspace, prepared.Pane,
 				fmt.Errorf("zmx session %q no longer exists", prepared.Pane.Backend.Ref), stdin, stdout)
 		}
+	}
+	if _, err := zmxNamespace(cfg.ZMX.SocketDir); err != nil {
+		return 1, err
 	}
 	cmd := localPaneBackendCommand(cfg, paths, prepared)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
@@ -2308,7 +2310,7 @@ func finishLocalPaneAttach(api API, cfg Config, kitty KittyClient, endpoint stri
 		}
 		return runLocalDeadPane(api, kitty, endpoint, windowID, workspace, recorded, paneBackendError(recorded), stdin, stdout)
 	}
-	exists, queryErr := zmxSessionExists(context.Background(), cfg.ZMX.Command, pane.Backend.Ref)
+	exists, queryErr := zmxSessionExists(context.Background(), cfg, pane.Backend.Ref)
 	if queryErr == nil && exists {
 		return processExitCode(runErr), nil
 	}
@@ -2319,23 +2321,6 @@ func finishLocalPaneAttach(api API, cfg Config, kitty KittyClient, endpoint stri
 		runErr = fmt.Errorf("zmx session %q exited", pane.Backend.Ref)
 	}
 	return runLocalDeadPane(api, kitty, endpoint, windowID, workspace, pane, runErr, stdin, stdout)
-}
-
-func zmxSessionExists(ctx context.Context, command, name string) (bool, error) {
-	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	out, _, err := (ExecRunner{}).Run(callCtx, command, "list", "--short")
-	if err != nil {
-		return false, err
-	}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) > 0 && fields[0] == name {
-			return true, nil
-		}
-	}
-	return false, scanner.Err()
 }
 
 func recordedDeadBackend(api API, workspaceID, paneID string) *Pane {
@@ -2526,7 +2511,7 @@ func runRemoteAttach(args []string, paths Paths, stdin io.Reader, stdout, stderr
 			}
 			return runRemoteDeadPane(api, workspace, pane, *attachmentID, paneBackendError(pane), stdin, stdout)
 		}
-		exists, err := zmxSessionExists(ctx, cfg.ZMX.Command, pane.Backend.Ref)
+		exists, err := zmxSessionExists(ctx, cfg, pane.Backend.Ref)
 		if err != nil {
 			return 1, err
 		}
@@ -2534,6 +2519,9 @@ func runRemoteAttach(args []string, paths Paths, stdin io.Reader, stdout, stderr
 			return runRemoteDeadPane(api, workspace, pane, *attachmentID,
 				fmt.Errorf("remote zmx session %q is missing", pane.Backend.Ref), stdin, stdout)
 		}
+	}
+	if _, err := zmxNamespace(cfg.ZMX.SocketDir); err != nil {
+		return 1, err
 	}
 	cmd := remotePaneBackendCommand(cfg, paths, prepared)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
@@ -2550,7 +2538,7 @@ func runRemoteAttach(args []string, paths Paths, stdin io.Reader, stdout, stderr
 		if !exited {
 			runErr = <-done
 		}
-		exists, queryErr := zmxSessionExists(ctx, cfg.ZMX.Command, pane.Backend.Ref)
+		exists, queryErr := zmxSessionExists(ctx, cfg, pane.Backend.Ref)
 		if queryErr == nil && !exists {
 			return runRemoteDeadPane(api, workspace, pane, *attachmentID,
 				fmt.Errorf("wait for remote zmx client readiness: %w", readyErr), stdin, stdout)
@@ -2593,7 +2581,7 @@ func finishRemotePaneAttach(api API, cfg Config, workspace *Workspace, pane *Pan
 		}
 		return runRemoteDeadPane(api, workspace, recorded, attachmentID, paneBackendError(recorded), stdin, stdout)
 	}
-	exists, queryErr := zmxSessionExists(context.Background(), cfg.ZMX.Command, pane.Backend.Ref)
+	exists, queryErr := zmxSessionExists(context.Background(), cfg, pane.Backend.Ref)
 	if queryErr != nil {
 		clearRemotePaneHeartbeat(api, workspace.ID, attachmentID, pane.ID)
 		return 1, fmt.Errorf("query remote zmx session after attachment exited: %w", queryErr)

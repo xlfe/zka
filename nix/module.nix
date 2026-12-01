@@ -171,6 +171,7 @@ let
       extra_args = cfg.kitty.extraArgs;
     };
     zmx.command = zmxCommand;
+    zmx.socket_dir = cfg.zmx.socketDir;
     ssh = {
       command = "${cfg.ssh.package}/bin/ssh";
       options = cfg.ssh.options ++ cfg.ssh.extraOptions;
@@ -282,6 +283,12 @@ in
         defaultText = lib.literalExpression ''"\${config.services.zka.package}/share/zka/kitty-watcher.py"'';
         description = "Global Kitty watcher used to trigger authoritative topology captures.";
       };
+    };
+
+    zmx.socketDir = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = "Absolute path to the pre-provisioned private zmx socket directory.";
     };
 
     zmx.package = lib.mkOption {
@@ -588,6 +595,7 @@ in
 
       environment.systemPackages = servicePath;
       environment.sessionVariables.ZKA_CONFIG = runtimeConfig;
+      environment.etc."zka/config.json".source = runtimeConfig;
 
       systemd.user.services.zkad = {
         description = "zka Kitty workspace daemon";

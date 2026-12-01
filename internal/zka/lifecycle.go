@@ -1,7 +1,6 @@
 package zka
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"sort"
@@ -389,20 +388,22 @@ func (d *Daemon) cleanupWorkspaceOnce(ctx context.Context, workspaceID string) b
 			problems = append(problems, fmt.Sprintf("close Kitty at %s: %v", endpoint, err))
 		}
 	}
-	active, err := listZMXSessions(ctx, d.runner, d.config.ZMX.Command)
+	active, err := listZMXSessions(ctx, d.runner, d.config)
 	if err != nil {
 		problems = append(problems, fmt.Sprintf("list zmx sessions: %v", err))
 		d.recordLifecycleError(workspaceID, targets, strings.Join(problems, "; "))
 		return false
 	}
+	remaining := map[string]bool{}
 	for _, pane := range targets {
-		if !active[pane.Backend.Ref] {
+		if active.status(pane.Backend.Ref) != zmxAlive {
 			continue
 		}
 		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, stderr, killErr := d.runner.Run(callCtx, d.config.ZMX.Command, "kill", pane.Backend.Ref, "--force")
+		_, stderr, killErr := runZMX(callCtx, d.runner, d.config, "kill", pane.Backend.Ref)
 		cancel()
 		if killErr != nil {
+			remaining[pane.ID] = true
 			detail := strings.TrimSpace(stderr)
 			if detail == "" {
 				detail = killErr.Error()
@@ -410,15 +411,18 @@ func (d *Daemon) cleanupWorkspaceOnce(ctx context.Context, workspaceID string) b
 			problems = append(problems, fmt.Sprintf("kill %s: %s", pane.Backend.Ref, detail))
 		}
 	}
-	active, err = listZMXSessions(ctx, d.runner, d.config.ZMX.Command)
+	beforeKill := active
+	active, err = listZMXSessions(ctx, d.runner, d.config)
+	if err == nil {
+		err = beforeKill.checkNamespace()
+	}
 	if err != nil {
 		problems = append(problems, fmt.Sprintf("confirm zmx sessions: %v", err))
 		d.recordLifecycleError(workspaceID, targets, strings.Join(problems, "; "))
 		return false
 	}
-	remaining := map[string]bool{}
 	for _, pane := range targets {
-		if active[pane.Backend.Ref] {
+		if active.status(pane.Backend.Ref) != zmxGone {
 			remaining[pane.ID] = true
 			problems = append(problems, "zmx session still exists: "+pane.Backend.Ref)
 		}
@@ -504,24 +508,6 @@ func (d *Daemon) workspaceCleanupLock(workspaceID string) *sync.Mutex {
 	return cleanup
 }
 
-func listZMXSessions(ctx context.Context, runner CommandRunner, command string) (map[string]bool, error) {
-	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	out, _, err := runner.Run(callCtx, command, "list", "--short")
-	if err != nil {
-		return nil, err
-	}
-	result := map[string]bool{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) != 0 {
-			result[fields[0]] = true
-		}
-	}
-	return result, scanner.Err()
-}
-
 func (d *Daemon) backendReconcileLoop(ctx context.Context) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -542,12 +528,31 @@ func (d *Daemon) reconcileBackends(ctx context.Context, workspaceRef string) (ba
 	// would be judged against a listing that predates it. Panes newer than this
 	// timestamp are skipped and reconsidered on the next tick.
 	listedBefore := time.Now().UTC()
-	active, err := listZMXSessions(ctx, d.runner, d.config.ZMX.Command)
+	active, err := listZMXSessions(ctx, d.runner, d.config)
 	if err != nil {
 		return backendReconcileResponse{}, fmt.Errorf("list zmx sessions: %w", err)
 	}
 
 	d.mu.Lock()
+	establishedCount, absentCount := 0, 0
+	for _, workspace := range d.state.Workspaces {
+		if workspace.RemoteHost != "" || workspace.DeletionPending {
+			continue
+		}
+		for _, pane := range workspace.Panes {
+			if !pane.BackendCreated || pane.BackendDead || pane.Retiring() || pane.Proposed() || !pane.UpdatedAt.Before(listedBefore) {
+				continue
+			}
+			establishedCount++
+			if active.status(pane.Backend.Ref) == zmxGone {
+				absentCount++
+			}
+		}
+	}
+	blockAbsence := absentCount >= 3 || (absentCount > 0 && absentCount == establishedCount)
+	if blockAbsence {
+		d.logger.Printf("zmx reconciliation deferred in %q: %d of %d established backends absent", active.dir, absentCount, establishedCount)
+	}
 	var workspaces []*Workspace
 	if workspaceRef != "" {
 		workspace, resolveErr := d.resolveWorkspaceLocked(workspaceRef)
@@ -646,7 +651,12 @@ func (d *Daemon) reconcileBackends(ctx context.Context, workspaceRef string) (ba
 				}
 			}
 			established = true
-			if active[pane.Backend.Ref] {
+			status := active.status(pane.Backend.Ref)
+			if status == zmxUnknown || (status == zmxGone && blockAbsence) {
+				pending = true
+				continue
+			}
+			if status == zmxAlive {
 				live = true
 				if pane.BackendDead && pane.Evidence.Event == "backend_missing" {
 					if !workspaceChanged {
@@ -768,14 +778,14 @@ func (d *Daemon) pendingBackendNames(workspaceID string) []string {
 	d.mu.Unlock()
 	queryCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	active, err := listZMXSessions(queryCtx, d.runner, d.config.ZMX.Command)
+	active, err := listZMXSessions(queryCtx, d.runner, d.config)
 	if err != nil {
 		sort.Strings(candidates)
 		return candidates
 	}
 	var names []string
 	for _, name := range candidates {
-		if active[name] {
+		if active.status(name) != zmxGone {
 			names = append(names, name)
 		}
 	}

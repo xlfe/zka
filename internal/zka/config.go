@@ -33,7 +33,8 @@ type Config struct {
 		ExtraArgs     []string `json:"extra_args"`
 	} `json:"kitty"`
 	ZMX struct {
-		Command string `json:"command"`
+		Command   string `json:"command"`
+		SocketDir string `json:"socket_dir"`
 	} `json:"zmx"`
 	SSH struct {
 		Command         string            `json:"command"`
@@ -147,7 +148,13 @@ func defaultConfig() Config {
 
 func LoadConfig() (Config, error) {
 	cfg := defaultConfig()
-	path := os.Getenv("ZKA_CONFIG")
+	path, supplied := os.LookupEnv("ZKA_CONFIG")
+	if !supplied {
+		const systemConfig = "/etc/zka/config.json"
+		if _, err := os.Lstat(systemConfig); !os.IsNotExist(err) {
+			path = systemConfig
+		}
+	}
 	if path != "" {
 		b, err := os.ReadFile(path)
 		if err != nil {
@@ -521,6 +528,9 @@ func applyConfigEnvironment(cfg *Config) {
 	}
 	if value := os.Getenv("ZKA_KITTY_WATCHER"); value != "" {
 		cfg.Kitty.Watcher = value
+	}
+	if value := os.Getenv("ZKA_ZMX_SOCKET_DIR"); value != "" {
+		cfg.ZMX.SocketDir = value
 	}
 	if value := os.Getenv("ZKA_ZMX_COMMAND"); value != "" {
 		cfg.ZMX.Command = value
