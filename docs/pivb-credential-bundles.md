@@ -160,7 +160,11 @@ Use only the AWS delegation for AWS-only sessions. The supervisor checks every
 delegation against the current claim before it launches the child, including
 for routed GCP-only sessions. Each AWS signing request checks the current
 claim again. Release or takeover blocks new signing under the old generation.
-Issued AWS credentials remain valid until their AWS expiration.
+ZKA checks the generation before writing a signing reply. A release can still
+commit between that check and completion of the write. Stream revocation
+closes active connections, but a reply that has already reached PIVB can
+still pass its signed-request freshness check. Issued AWS credentials remain
+valid until their AWS expiration.
 
 The external production launcher must support descriptor v3 for AWS-only and
 dual-cloud sessions. It mounts `session.json`, one `session.sock` and the

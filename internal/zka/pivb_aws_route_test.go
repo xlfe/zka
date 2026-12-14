@@ -51,7 +51,7 @@ func awsRouteFixture(t *testing.T, remote bool) (*Daemon, *Workspace, *Credentia
 	return d, workspace, claim
 }
 
-func awsRouteRequest(t *testing.T, d *Daemon, workspaceID, path, body, trailing string) *http.Response {
+func awsRouteRequest(t *testing.T, d *Daemon, workspaceID, path, body, trailing string, afterWrite ...func(net.Conn)) *http.Response {
 	t.Helper()
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
@@ -64,7 +64,11 @@ func awsRouteRequest(t *testing.T, d *Daemon, workspaceID, path, body, trailing 
 	go d.serveCredentialRoute(context.Background(), listener, server)
 	wire := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: pivb-forward\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s%s",
 		path, len(body), body, trailing)
-	go func() { _, _ = io.WriteString(client, wire) }()
+	go func() {
+		if _, err := io.WriteString(client, wire); err == nil && len(afterWrite) != 0 {
+			afterWrite[0](client)
+		}
+	}()
 	res, err := http.ReadResponse(bufio.NewReader(client), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +119,7 @@ func TestPIVBAuthorizeCompleteSetAtRemoteOrigin(t *testing.T) {
 }
 
 func TestPIVBAWSSignUsesClaimIdentityAndPreservesSignedRequest(t *testing.T) {
-	for _, mode := range []string{"local", "remote slow touch", "remote release", "remote takeover", "remote binding mismatch"} {
+	for _, mode := range []string{"local", "remote slow touch", "remote release", "remote takeover", "remote binding mismatch", "remote extra bytes", "local extra bytes"} {
 		t.Run(mode, func(t *testing.T) {
 			testPIVBAWSSignRoute(t, mode)
 		})
@@ -124,7 +128,9 @@ func TestPIVBAWSSignUsesClaimIdentityAndPreservesSignedRequest(t *testing.T) {
 
 func testPIVBAWSSignRoute(t *testing.T, mode string) {
 	t.Helper()
-	remote, release := mode != "local", mode == "remote release"
+	remote, release := strings.HasPrefix(mode, "remote"), mode == "remote release"
+	extra := strings.HasSuffix(mode, "extra bytes")
+	signing, cancelled := make(chan struct{}), make(chan struct{})
 	mismatch := mode == "remote binding mismatch"
 	slow := mode == "remote slow touch"
 	takeover := mode == "remote takeover"
@@ -193,6 +199,12 @@ func testPIVBAWSSignRoute(t *testing.T, mode string) {
 			fc.OperationID == "" || fc.WindowSeconds != 0 || fc.WindowDeadline != 0 {
 			t.Errorf("provider received unexpected authority: %+v", request)
 		}
+		if extra {
+			close(signing)
+			<-r.Context().Done()
+			close(cancelled)
+			return
+		}
 		if slow {
 			timer := time.NewTimer(20 * time.Second)
 			defer timer.Stop()
@@ -225,6 +237,29 @@ func testPIVBAWSSignRoute(t *testing.T, mode string) {
 	invalid := awsRouteRequest(t, d, workspace.ID, "/v1/aws/create-session/sign", strings.Replace(body, "1200", "3600", 1), "")
 	if invalid.StatusCode < 400 || providerCalls.Load() != 0 {
 		t.Fatalf("unclaimed signing request got HTTP %d with %d provider calls", invalid.StatusCode, providerCalls.Load())
+	}
+	oversized := awsRouteRequest(t, d, workspace.ID, "/v1/aws/create-session/sign", body+strings.Repeat(" ", (16<<10)+1-len(body)), "")
+	if oversized.StatusCode != http.StatusBadRequest || providerCalls.Load() != 0 {
+		t.Fatalf("oversized signing request got HTTP %d with %d provider calls", oversized.StatusCode, providerCalls.Load())
+	}
+	if extra {
+		res := awsRouteRequest(t, d, workspace.ID, "/v1/aws/create-session/sign", body, "", func(client net.Conn) {
+			select {
+			case <-signing:
+				_, _ = io.WriteString(client, "POST /v1/aws/create-session/sign HTTP/1.1\r\nHost: pivb-forward\r\n\r\n")
+			case <-time.After(3 * time.Second):
+				t.Error("signing did not reach the provider")
+			}
+		})
+		if res.StatusCode < 400 || providerCalls.Load() != 1 {
+			t.Fatalf("extra bytes during signing returned HTTP %d with %d provider calls", res.StatusCode, providerCalls.Load())
+		}
+		select {
+		case <-cancelled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("provider signing was not cancelled")
+		}
+		return
 	}
 	started := time.Now()
 	res := awsRouteRequest(t, d, workspace.ID, "/v1/aws/create-session/sign", body, "")

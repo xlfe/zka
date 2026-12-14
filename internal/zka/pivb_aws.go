@@ -140,7 +140,7 @@ func writePIVBRouteJSON(conn net.Conn, body []byte) error {
 	return response.Write(conn)
 }
 
-func bindPIVBAWSResponse(body []byte, card CredentialPIVBCard, trusted pivbForwardContext) ([]byte, error) {
+func bindPIVBAWSResponse(body []byte, card CredentialPIVBCard, trusted *pivbForwardContext) ([]byte, error) {
 	var response pivbAWSSignResponse
 	var signed struct {
 		Serial      uint32 `json:"serial"`
@@ -159,7 +159,7 @@ func bindPIVBAWSResponse(body []byte, card CredentialPIVBCard, trusted pivbForwa
 	if validateRemoteWorkspaceID(trusted.OperationID) != nil {
 		return nil, errors.New("invalid AWS signing operation ID")
 	}
-	response.ExpectedCard, response.ForwardContext = card, trusted
+	response.ExpectedCard, response.ForwardContext = card, *trusted
 	return json.Marshal(response)
 }
 
@@ -200,14 +200,18 @@ func (d *Daemon) forwardAWSSign(ctx context.Context, stream net.Conn, body []byt
 	if err != nil || len(raw) > pivbForwardResponseMax {
 		return writePIVBProxyError(stream, http.StatusBadGateway, "PIVB_UNAVAILABLE", "invalid AWS signing response")
 	}
-	bound, err := bindPIVBAWSResponse(raw, manifest.Card, trusted)
+	bound, err := bindPIVBAWSResponse(raw, manifest.Card, &trusted)
 	if err != nil {
 		return writePIVBProxyError(stream, http.StatusBadGateway, "PIVB_UNAVAILABLE", err.Error())
 	}
 	if !current() || ctx.Err() != nil {
 		return writePIVBProxyError(stream, http.StatusServiceUnavailable, "PIVB_UNAVAILABLE", "workspace claim changed")
 	}
-	return writePIVBRouteJSON(stream, bound)
+	if err := writePIVBRouteJSON(stream, bound); err != nil {
+		return err
+	}
+	d.logAWSSignSuccess("local", req, trusted)
+	return nil
 }
 
 func watchPIVBRouteClient(client net.Conn, cancel context.CancelFunc) {
@@ -266,7 +270,7 @@ func authorizePIVBRoute(stream net.Conn, body []byte, manifest *CredentialPIVBMa
 	return writePIVBRouteJSON(stream, []byte(`{"version":1,"authorized":true}`))
 }
 
-func proxyRemoteAWSSign(ctx context.Context, stream, client net.Conn, card CredentialPIVBCard, trusted pivbForwardContext, current func() bool) {
+func (d *Daemon) proxyRemoteAWSSign(ctx context.Context, stream, client net.Conn, card CredentialPIVBCard, trusted pivbForwardContext, req pivbAWSSignRequest, current func() bool) {
 	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(stream, pivbForwardResponseMax+(8<<10))), nil)
 	if err != nil {
 		_ = writePIVBProxyError(client, http.StatusBadGateway, "PIVB_UNAVAILABLE", "remote AWS signing provider is unavailable")
@@ -282,7 +286,7 @@ func proxyRemoteAWSSign(ctx context.Context, stream, client net.Conn, card Crede
 		_ = writePIVBProxyError(client, http.StatusBadGateway, "PIVB_UNAVAILABLE", "invalid remote AWS signing response")
 		return
 	}
-	bound, err := bindPIVBAWSResponse(raw, card, trusted)
+	bound, err := bindPIVBAWSResponse(raw, card, &trusted)
 	if err != nil {
 		_ = writePIVBProxyError(client, http.StatusBadGateway, "PIVB_UNAVAILABLE", err.Error())
 		return
@@ -291,5 +295,13 @@ func proxyRemoteAWSSign(ctx context.Context, stream, client net.Conn, card Crede
 		_ = writePIVBProxyError(client, http.StatusServiceUnavailable, "PIVB_UNAVAILABLE", "workspace claim changed")
 		return
 	}
-	_ = writePIVBRouteJSON(client, bound)
+	if writePIVBRouteJSON(client, bound) == nil {
+		d.logAWSSignSuccess("remote", req, trusted)
+	}
+}
+
+func (d *Daemon) logAWSSignSuccess(route string, req pivbAWSSignRequest, trusted pivbForwardContext) {
+	d.logger.Printf("PIVB route AWS sign succeeded attachment_mode=route-required protocol=%d route=%s workspace=%s bundle=%s generation=%d provider_node=%s provider_attachment=%s operation=%s alias=%s role_arn=%q",
+		managedPIVBAttachmentProtocol(d.config), route, trusted.WorkspaceID, trusted.Bundle, trusted.ClaimGeneration,
+		trusted.ProviderNodeID, trusted.ProviderAttachID, trusted.OperationID, req.Alias, req.Binding.RoleARN)
 }

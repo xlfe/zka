@@ -359,6 +359,7 @@ func (d *Daemon) serveLocalCredentialRoute(ctx context.Context, client net.Conn,
 func (d *Daemon) serveRemoteCredentialRoute(ctx context.Context, client net.Conn, hello credentialStreamHello, claim *CredentialClaim, originNodeID string) {
 	var path string
 	var body []byte
+	var awsSign pivbAWSSignRequest
 	isPIVB := hello.Capability == credentialCapabilityPIVB
 	if isPIVB && claim.PIVB == nil {
 		d.writeCredentialRouteUnavailable(client, hello.Capability, "workspace claim has no PIVB manifest")
@@ -384,6 +385,7 @@ func (d *Daemon) serveRemoteCredentialRoute(ctx context.Context, client net.Conn
 				_ = writePIVBProxyError(client, http.StatusForbidden, "PIVB_CONFIG", err.Error())
 				return
 			}
+			awsSign = req
 			body, _ = json.Marshal(req)
 		}
 		if !current() {
@@ -426,7 +428,7 @@ func (d *Daemon) serveRemoteCredentialRoute(ctx context.Context, client net.Conn
 		if path == pivbAWSSignPath {
 			trusted := pivbForwardContext{OriginNodeID: originNodeID, WorkspaceID: hello.Workspace, Bundle: hello.Bundle,
 				ClaimGeneration: hello.Generation, ProviderNodeID: claim.OwnerNodeID, ProviderAttachID: claim.OwnerAttachmentID}
-			proxyRemoteAWSSign(ctx, stream, client, claim.PIVB.Card, trusted, current)
+			d.proxyRemoteAWSSign(ctx, stream, client, claim.PIVB.Card, trusted, awsSign, current)
 			return
 		}
 		// The origin stamps the same window pair the provider will stamp from its
