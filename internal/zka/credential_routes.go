@@ -2,6 +2,7 @@ package zka
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -356,6 +357,41 @@ func (d *Daemon) serveLocalCredentialRoute(ctx context.Context, client net.Conn,
 }
 
 func (d *Daemon) serveRemoteCredentialRoute(ctx context.Context, client net.Conn, hello credentialStreamHello, claim *CredentialClaim, originNodeID string) {
+	var path string
+	var body []byte
+	isPIVB := hello.Capability == credentialCapabilityPIVB
+	if isPIVB && claim.PIVB == nil {
+		d.writeCredentialRouteUnavailable(client, hello.Capability, "workspace claim has no PIVB manifest")
+		return
+	}
+	deadline := deadlineOr(ctx, time.Now().Add(26*time.Second))
+	current := func() bool { return d.currentPIVBClaim("", hello.Workspace, hello.Bundle, hello.Generation) }
+	if isPIVB {
+		_ = client.SetDeadline(deadline)
+		var err error
+		path, body, err = readPIVBRouteRequest(client)
+		if err != nil {
+			_ = writePIVBProxyError(client, http.StatusBadRequest, "PIVB_CONFIG", err.Error())
+			return
+		}
+		switch path {
+		case pivbAuthorizePath:
+			_ = authorizePIVBRoute(client, body, claim.PIVB, current)
+			return
+		case pivbAWSSignPath:
+			req, err := decodePIVBAWSSign(body, claim.PIVB)
+			if err != nil {
+				_ = writePIVBProxyError(client, http.StatusForbidden, "PIVB_CONFIG", err.Error())
+				return
+			}
+			body, _ = json.Marshal(req)
+		}
+		if !current() {
+			d.writeCredentialRouteUnavailable(client, hello.Capability, "workspace claim changed")
+			return
+		}
+	}
+
 	d.credentialMu.Lock()
 	transport := d.credentialTransports[claim.OwnerNodeID]
 	d.credentialMu.Unlock()
@@ -369,24 +405,40 @@ func (d *Daemon) serveRemoteCredentialRoute(ctx context.Context, client net.Conn
 		return
 	}
 	defer stream.Close()
+	if isPIVB {
+		_ = stream.SetDeadline(deadline)
+	}
 	if err := writeCredentialStreamHello(stream, hello); err != nil {
 		return
 	}
-	if hello.Capability == credentialCapabilityPIVB && claim.PIVB != nil {
-		// PIVB responses are inspected and rebound below, but the request still
-		// has to travel to the provider concurrently (HTTP clients do not close
-		// the connection after writing a request).
-		go func() { _, _ = io.Copy(stream, client) }()
+	if isPIVB {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+		defer stop()
+		watchPIVBRouteClient(client, cancel)
+		if ctx.Err() != nil || !current() {
+			return
+		}
+		if err := newPIVBRouteRequest(path, body).Write(stream); err != nil {
+			return
+		}
+		if path == pivbAWSSignPath {
+			trusted := pivbForwardContext{OriginNodeID: originNodeID, WorkspaceID: hello.Workspace, Bundle: hello.Bundle,
+				ClaimGeneration: hello.Generation, ProviderNodeID: claim.OwnerNodeID, ProviderAttachID: claim.OwnerAttachmentID}
+			proxyRemoteAWSSign(ctx, stream, client, claim.PIVB.Card, trusted, current)
+			return
+		}
 		// The origin stamps the same window pair the provider will stamp from its
 		// mirror of this claim, so the forward context the pane reads back reports
 		// the grant the mint was actually made under.
 		grantWindow, grantDeadline := pivbGrantWindow(claim.WindowSeconds, claim.UpdatedAt, time.Now())
-		ctx := pivbForwardContext{
+		trusted := pivbForwardContext{
 			OriginNodeID: originNodeID, WorkspaceID: hello.Workspace, Bundle: hello.Bundle,
 			ClaimGeneration: hello.Generation, ProviderNodeID: claim.OwnerNodeID, ProviderAttachID: claim.OwnerAttachmentID,
 			WindowSeconds: grantWindow, WindowDeadline: grantDeadline,
 		}
-		if bound, succeeded := proxyRemotePIVBResponse(stream, client, claim.PIVB.Card, ctx); succeeded {
+		if bound, succeeded := proxyRemotePIVBResponse(stream, client, claim.PIVB.Card, trusted); succeeded {
 			d.logger.Printf("PIVB route mint succeeded attachment_mode=route-required protocol=%d route=remote workspace=%s bundle=%s generation=%d provider_node=%s provider_attachment=%s operation=%s",
 				managedPIVBAttachmentProtocol(d.config), hello.Workspace, hello.Bundle, hello.Generation, claim.OwnerNodeID, claim.OwnerAttachmentID, bound.OperationID)
 		}

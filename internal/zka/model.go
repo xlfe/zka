@@ -45,7 +45,7 @@ const (
 	// remote pane, and sends the source pane instead. An origin that predates
 	// this would quietly place every remote pane in the home directory, so the
 	// version check turns that into an explicit upgrade prompt.
-	remoteProtocolVersion = 16
+	remoteProtocolVersion = 17
 	remoteProtocolName    = "zka.workspace"
 	remoteProtocolMax     = 1 << 20
 )
@@ -398,12 +398,21 @@ type CredentialPIVBAlias struct {
 	AssertionLifetimeS int64 `json:"assertion_lifetime_s,omitempty"`
 }
 
+type CredentialAWSBinding struct {
+	TrustAnchorARN string `json:"trust_anchor_arn"`
+	ProfileARN     string `json:"profile_arn"`
+	RoleARN        string `json:"role_arn"`
+	DurationS      int    `json:"duration_s"`
+}
+
 type CredentialPIVBManifest struct {
-	ProtocolVersion  int                            `json:"protocol_version"`
-	ProviderResource string                         `json:"provider_resource"`
-	IssuerURI        string                         `json:"issuer_uri"`
-	Aliases          map[string]CredentialPIVBAlias `json:"aliases"`
-	Card             CredentialPIVBCard             `json:"card"`
+	AWSProtocolVersion int                             `json:"aws_protocol_version,omitempty"`
+	AWSAliases         map[string]CredentialAWSBinding `json:"aws_aliases,omitempty"`
+	ProtocolVersion    int                             `json:"protocol_version"`
+	ProviderResource   string                          `json:"provider_resource"`
+	IssuerURI          string                          `json:"issuer_uri"`
+	Aliases            map[string]CredentialPIVBAlias  `json:"aliases"`
+	Card               CredentialPIVBCard              `json:"card"`
 	// MaxGrantWindowS is the longest authorisation window the provider will
 	// grant this claim. Zero means the provider grants no windows at all.
 	MaxGrantWindowS int64 `json:"max_grant_window_s,omitempty"`

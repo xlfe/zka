@@ -935,7 +935,7 @@ func (d *Daemon) handleCredentialStream(ctx context.Context, host string, stream
 		if originNode == "" {
 			return
 		}
-		_ = d.proxyPIVBMint(ctx, stream, hello.Workspace, hello.Bundle, hello.Generation, "", originNode, claim.PIVB, claim.WindowSeconds, claim.UpdatedAt)
+		_ = d.proxyPIVBProvider(ctx, stream, host, hello.Workspace, hello.Bundle, hello.Generation, claim.OwnerAttachmentID, originNode, claim.PIVB, claim.WindowSeconds, claim.UpdatedAt)
 		return
 	default:
 		return

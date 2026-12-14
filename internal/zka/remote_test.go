@@ -929,3 +929,12 @@ func TestRemoteDeadPaneIsReadyWhilePlaceholderClientIsAlive(t *testing.T) {
 		t.Fatalf("dead pane readiness = %#v", ready)
 	}
 }
+
+func TestRemoteProtocolRejectsPreAWSManifestPeer(t *testing.T) {
+	client := remoteClient{host: "old-peer", stateCh: make(chan struct{})}
+	hello := strings.NewReader("{\"protocol\":\"zka.workspace\",\"version\":16,\"type\":\"hello\"}\n")
+	client.readLoop(context.Background(), hello)
+	if client.terminal == nil || !strings.Contains(client.terminal.Error(), "upgrade zka on both machines") {
+		t.Fatalf("expected old peer upgrade error, got %v", client.terminal)
+	}
+}

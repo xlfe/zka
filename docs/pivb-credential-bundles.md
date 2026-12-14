@@ -1,9 +1,9 @@
 # PIVB credential bundles
 
-ZKA can route PIVB subject-token mints as a workspace-owned credential
-capability. The sandbox contract does not change: `pivb agent-session` still
-delegates one fixed alias through one ephemeral socket, while its trusted-host
-side talks to a stable ZKA socket for the selected workspace.
+ZKA routes PIVB GCP subject-token mints and AWS Roles Anywhere signing as a
+workspace-owned credential capability. A sandbox uses one ephemeral socket for
+its delegated aliases. The trusted `pivb agent-session` supervisor uses one
+stable ZKA socket for the selected workspace.
 
 ```text
 sandbox fixed-alias session.sock
@@ -15,14 +15,12 @@ sandbox fixed-alias session.sock
   → YubiKey slot 9c
 ```
 
-The route is semantic. It accepts only `POST /v1/mint` with a complete PIVB
-forwarding protocol v3 request. PIVB and ZKA strictly decode the same versioned
-request and response contract; a mixed-version deployment fails closed and
-requires upgrading both peers. Both sides read the `version` field before strict
-decoding so skew is reported as skew rather than as a malformed request, and a
-PIVB manifest persisted under v2 fails closed until its bundle is released and
-re-claimed. The route does not carry raw digests, APDUs, PINs, unlock requests,
-PC/SC, configuration, STS calls, IAM calls, or Google access tokens.
+The route accepts GCP v3 mints at `POST /v1/mint` and AWS v1 signing requests
+at `POST /v1/aws/create-session/sign`. It also checks complete delegation sets
+at `POST /v1/aws/authorize` before a routed session starts. Incompatible
+forwarding versions fail closed. A PIVB manifest persisted under GCP v2 fails
+closed until its bundle is released and re-claimed. The route carries only
+these operations and their versioned fields.
 
 ## Configure the bundle
 
@@ -135,10 +133,58 @@ pivb agent-session \
   -- sbx codex
 ```
 
-The four sandbox mounts remain `session.sock`, `credential.json`,
-`session.json`, and the static `pivb-agent-subject-token` helper. The ZKA route,
-`forward.sock`, `wif.sock`, `control.sock`, card-lease socket, PIVB config,
-PC/SC socket, and YubiKey devices stay outside the sandbox.
+A GCP-only sandbox uses descriptor v2 and mounts `session.sock`,
+`session.json`, `credential.json`, and the static
+`pivb-agent-subject-token` helper.
+
+### Routed AWS Roles Anywhere
+
+Add the AWS alias to the bundle's `pivb.aliases` allowlist on both ZKA peers.
+Configure the same AWS binding and card enrolment in PIVB at the origin and
+provider. The card provider requires `[wif]` for live card discovery, including
+for an AWS-only session. Release and re-claim the bundle after adding an AWS
+alias so the new generation records its binding.
+
+From a ready workspace route, delegate one alias per cloud:
+
+```fish
+set pivb_route (zka workspace credentials endpoint example-project)
+pivb agent-session \
+  --route-socket "$pivb_route" \
+  --delegate ro=codex:agentic/ro \
+  --delegate aws-ro=codex:agentic/aws-ro \
+  -- agent-sandbox-launcher codex
+```
+
+Use only the AWS delegation for AWS-only sessions. The supervisor checks every
+delegation against the current claim before it launches the child, including
+for routed GCP-only sessions. Each AWS signing request checks the current
+claim again. Release or takeover blocks new signing under the old generation.
+Issued AWS credentials remain valid until their AWS expiration.
+
+The external production launcher must support descriptor v3 for AWS-only and
+dual-cloud sessions. It mounts `session.json`, one `session.sock` and the
+credential file and static helper for each delegated cloud. AWS uses
+`aws-config` and `pivb-agent-aws-credentials`. The launcher hides `~/.aws`,
+scrubs inherited AWS credential selectors and endpoint overrides, and applies
+the generated profile. The ZKA route, `forward.sock`, `wif.sock`,
+`control.sock`, card-lease socket, PIVB config, PC/SC socket, and YubiKey
+devices stay outside the sandbox.
+
+For a managed deployment, upgrade ZKA on every peer first, then PIVB, then the
+external launcher. Mixed ZKA peers reject the remote handshake. Updated ZKA
+continues to accept GCP-only claims with older PIVB. Descriptor v2 GCP sessions
+can use the existing launcher.
+
+Before enabling remote AWS, exercise the production launcher with AWS-only,
+dual-cloud and GCP-only sessions. Inspect the mounts and environment in fresh
+and nested Codex and Claude sandboxes. From a card-free origin with a remote
+card, verify GCP and AWS identities in the same sandbox and confirm that S3
+denies `CreateBucket` in the approved test account. Verify that an out-of-claim
+alias for either cloud prevents child launch. Exercise protocol version skew,
+release and takeover while the signer waits for touch.
+
+### Local activation
 
 The launcher may call `activate-local --if-unclaimed` on every start. When a
 claim already exists, ZKA returns it unchanged before selecting a local

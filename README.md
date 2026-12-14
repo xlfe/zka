@@ -653,7 +653,8 @@ its card-free PIVB policy. On every successful mint the origin relay binds the
 response to that active route pin, which origin-side pivbd verifies alongside
 the signed token and local enrollment. See
 [PIVB credential bundles](docs/pivb-credential-bundles.md) for the launcher,
-PIVB service, timeout, and smart-card lease contract.
+PIVB service, timeout, and smart-card lease contract. For AWS-only or dual-cloud
+sessions, see the [routed AWS setup and rollout](docs/pivb-credential-bundles.md#routed-aws-roles-anywhere).
 
 ### PIVB grant windows
 
@@ -1437,9 +1438,10 @@ admission of new remote panes durable, including across authoritative cache
 refreshes. Version 0.10.3 bounds attention-driven Kitty remote control to the
 affected workspace and visibly changed panes, coalesces duplicate presentation
 writes, and ignores watcher feedback from those writes. Existing managed Kitty
-processes must be restarted to load the updated watcher. It speaks PIVB
-forwarding protocol 3 and daemon/remote protocol 16, so pivb 0.5.0 and zka
-0.10.3 must be deployed together. Upgrades from an older
+processes must be restarted to load the updated watcher. Version 0.10.3 speaks
+PIVB forwarding protocol 3 and daemon/remote protocol 16. The current tree
+raises the ZKA remote protocol to 17 for AWS claims. Upgrade ZKA on every
+peer before upgrading PIVB or the external sandbox launcher. Upgrades from an older
 protocol still require every PIVB bundle to be released and re-claimed and zka
 daemons to be upgraded as one fleet; 0.10.2 to 0.10.3 changes neither protocol
 nor persisted state.

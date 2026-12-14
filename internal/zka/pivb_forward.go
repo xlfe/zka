@@ -24,6 +24,7 @@ import (
 
 const (
 	pivbForwardProtocolVersion = 3
+	pivbAWSProtocolVersion     = 1
 	pivbForwardBodyMax         = 16 << 10
 	pivbForwardResponseMax     = 96 << 10
 )
@@ -157,8 +158,8 @@ func buildPIVBManifest(ctx context.Context, cfg Config, aliases []string) (*Cred
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, pivbForwardResponseMax+1))
-	if err != nil {
-		return nil, err
+	if err != nil || len(body) > pivbForwardResponseMax {
+		return nil, errors.New("PIVB provider description response is invalid")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, describePIVBError("describe PIVB provider", errors.New(strings.TrimSpace(string(body))))
@@ -171,24 +172,49 @@ func buildPIVBManifest(ctx context.Context, cfg Config, aliases []string) (*Cred
 		return nil, errors.New(pivbForwardVersionSkew("PIVB provider", description.Version))
 	}
 	if description.ProviderResource == "" || description.IssuerURI == "" {
-		return nil, errors.New("PIVB provider description is incomplete")
+		return nil, errors.New("routed PIVB requires [wif] on the card provider, including for AWS-only sessions")
 	}
 	if err := validatePIVBCard(description.Card); err != nil {
 		return nil, fmt.Errorf("PIVB provider card: %w", err)
 	}
-	allowed := make(map[string]CredentialPIVBAlias, len(aliases))
-	for _, alias := range aliases {
-		binding, ok := description.Aliases[alias]
-		if !ok || binding.Target == "" {
-			return nil, fmt.Errorf("PIVB provider does not configure allowed alias %q", alias)
-		}
-		allowed[alias] = binding
-	}
-	return &CredentialPIVBManifest{
+	manifest := &CredentialPIVBManifest{
 		ProtocolVersion: description.Version, ProviderResource: description.ProviderResource,
-		IssuerURI: description.IssuerURI, Aliases: allowed, Card: description.Card,
+		IssuerURI: description.IssuerURI, Aliases: make(map[string]CredentialPIVBAlias), Card: description.Card,
 		MaxGrantWindowS: description.MaxGrantWindowS,
-	}, nil
+	}
+	var unmatched []string
+	for _, alias := range aliases {
+		if binding, ok := description.Aliases[alias]; ok && binding.Target != "" {
+			manifest.Aliases[alias] = binding
+		} else {
+			unmatched = append(unmatched, alias)
+		}
+	}
+	if len(unmatched) == 0 {
+		return manifest, nil
+	}
+	policy, err := readPIVBAWSPolicy(ctx, client)
+	if err != nil {
+		return nil, fmt.Errorf("resolve PIVB aliases %v: %w", unmatched, err)
+	}
+	if !pivbCardEnrolled(manifest.Card, policy.EnrolledKeys) {
+		return nil, errors.New("live PIVB card is not enrolled in the provider AWS policy")
+	}
+	for alias := range manifest.Aliases {
+		if _, overlap := policy.Aliases[alias]; overlap {
+			return nil, fmt.Errorf("PIVB provider advertises alias %q for both GCP and AWS", alias)
+		}
+	}
+	manifest.AWSAliases = make(map[string]CredentialAWSBinding, len(unmatched))
+	for _, alias := range unmatched {
+		binding, ok := policy.Aliases[alias]
+		if !ok || !validPIVBAWSBinding(binding) {
+			return nil, fmt.Errorf("PIVB provider does not configure an AWS binding for allowed alias %q", alias)
+		}
+		manifest.AWSAliases[alias] = binding
+	}
+	manifest.AWSProtocolVersion = pivbAWSProtocolVersion
+	return manifest, nil
 }
 
 // invalidatePIVBReuse tells the local pivbd to stop reusing a claim's
@@ -257,6 +283,56 @@ func postPIVBInvalidate(ctx context.Context, socket, workspaceID string, generat
 	return decoded.Purged, nil
 }
 
+type pivbAWSPolicy struct {
+	Version      int                             `json:"version"`
+	Aliases      map[string]CredentialAWSBinding `json:"aliases"`
+	EnrolledKeys []pivbEnrolledKey               `json:"enrolled_keys"`
+}
+
+func readPIVBAWSPolicy(ctx context.Context, client *http.Client) (pivbAWSPolicy, error) {
+	var policy pivbAWSPolicy
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://pivb-forward/v1/aws/policy", nil)
+	if err != nil {
+		return policy, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return policy, fmt.Errorf("read PIVB AWS policy: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
+		return policy, errors.New("PIVB AWS policy is unavailable; upgrade PIVB for routed AWS support")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return policy, fmt.Errorf("read PIVB AWS policy: HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, pivbForwardResponseMax+1))
+	if err != nil || len(body) > pivbForwardResponseMax {
+		return policy, errors.New("PIVB AWS policy response is invalid")
+	}
+	if err := decodeStrictJSON(body, &policy); err != nil {
+		return policy, fmt.Errorf("decode PIVB AWS policy: %w", err)
+	}
+	if policy.Version != pivbAWSProtocolVersion {
+		return policy, fmt.Errorf("unsupported PIVB AWS policy version %d; upgrade PIVB and ZKA together", policy.Version)
+	}
+	return policy, nil
+}
+
+func pivbCardEnrolled(card CredentialPIVBCard, keys []pivbEnrolledKey) bool {
+	for _, key := range keys {
+		if key.Serial == card.Serial && key.KeyID == card.KeyID {
+			return true
+		}
+	}
+	return false
+}
+
+func validPIVBAWSBinding(binding CredentialAWSBinding) bool {
+	return binding.TrustAnchorARN != "" && binding.ProfileARN != "" &&
+		binding.RoleARN != "" && binding.DurationS > 0
+}
+
 func validatePIVBClaimAgainstLocalPolicy(ctx context.Context, cfg Config, manifest *CredentialPIVBManifest) error {
 	socket := credentialPIVBForwardSocket(cfg)
 	if socket == "" || !filepath.IsAbs(socket) {
@@ -264,6 +340,23 @@ func validatePIVBClaimAgainstLocalPolicy(ctx context.Context, cfg Config, manife
 	}
 	client := newPIVBHTTPClient(socket, 25*time.Second)
 	defer client.CloseIdleConnections()
+	if len(manifest.AWSAliases) > 0 {
+		policy, err := readPIVBAWSPolicy(ctx, client)
+		if err != nil {
+			return fmt.Errorf("origin: %w", err)
+		}
+		for alias, binding := range manifest.AWSAliases {
+			if local, ok := policy.Aliases[alias]; !ok || local != binding {
+				return fmt.Errorf("remote PIVB AWS alias %q binding does not match the origin PIVB configuration", alias)
+			}
+		}
+		if !pivbCardEnrolled(manifest.Card, policy.EnrolledKeys) {
+			return fmt.Errorf("remote PIVB card %d/%s is not enrolled in the origin AWS policy", manifest.Card.Serial, manifest.Card.KeyID)
+		}
+	}
+	if len(manifest.Aliases) == 0 && len(manifest.AWSAliases) > 0 {
+		return nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://pivb-forward/v1/policy", nil)
 	if err != nil {
 		return err
@@ -295,10 +388,8 @@ func validatePIVBClaimAgainstLocalPolicy(ctx context.Context, cfg Config, manife
 			return fmt.Errorf("remote PIVB alias %q target does not match the origin PIVB configuration", alias)
 		}
 	}
-	for _, key := range policy.EnrolledKeys {
-		if key.Serial == manifest.Card.Serial && key.KeyID == manifest.Card.KeyID {
-			return nil
-		}
+	if pivbCardEnrolled(manifest.Card, policy.EnrolledKeys) {
+		return nil
 	}
 	return fmt.Errorf("remote PIVB card %d/%s is not enrolled on the origin", manifest.Card.Serial, manifest.Card.KeyID)
 }
@@ -376,9 +467,19 @@ func samePIVBPolicy(bundle CredentialBundleConfig, manifest *CredentialPIVBManif
 		return false
 	}
 	want := append([]string(nil), bundle.PIVB.Aliases...)
-	got := make([]string, 0, len(manifest.Aliases))
+	if len(manifest.AWSAliases) == 0 && manifest.AWSProtocolVersion != 0 ||
+		len(manifest.AWSAliases) > 0 && manifest.AWSProtocolVersion != pivbAWSProtocolVersion {
+		return false
+	}
+	got := make([]string, 0, len(manifest.Aliases)+len(manifest.AWSAliases))
 	for alias := range manifest.Aliases {
 		if manifest.Aliases[alias].Target == "" {
+			return false
+		}
+		got = append(got, alias)
+	}
+	for alias, binding := range manifest.AWSAliases {
+		if _, overlap := manifest.Aliases[alias]; overlap || !validPIVBAWSBinding(binding) {
 			return false
 		}
 		got = append(got, alias)
@@ -412,23 +513,38 @@ func pivbGrantWindow(windowSeconds int64, anchor, now time.Time) (int64, int64) 
 // window pair is the claim's, never the caller's: windowSeconds is what the
 // operator asked for and grantAnchor is the claim write the grant opens from.
 func (d *Daemon) proxyPIVBMint(ctx context.Context, stream net.Conn, workspace, bundleName string, generation uint64, ownerAttachment, originNode string, manifest *CredentialPIVBManifest, windowSeconds int64, grantAnchor time.Time) error {
+	return d.proxyPIVBProvider(ctx, stream, "", workspace, bundleName, generation, ownerAttachment, originNode, manifest, windowSeconds, grantAnchor)
+}
+
+func (d *Daemon) proxyPIVBProvider(ctx context.Context, stream net.Conn, host, workspace, bundleName string, generation uint64, ownerAttachment, originNode string, manifest *CredentialPIVBManifest, windowSeconds int64, grantAnchor time.Time) error {
 	if manifest == nil {
 		return errors.New("PIVB claim has no manifest")
 	}
 	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
 	defer stop()
 	_ = stream.SetDeadline(deadlineOr(ctx, time.Now().Add(26*time.Second)))
-	request, err := http.ReadRequest(bufio.NewReader(io.LimitReader(stream, pivbForwardBodyMax+8<<10)))
+	path, body, err := readPIVBRouteRequest(stream)
 	if err != nil {
-		return fmt.Errorf("read PIVB mint request: %w", err)
+		return writePIVBProxyError(stream, http.StatusBadRequest, "PIVB_CONFIG", err.Error())
 	}
-	defer request.Body.Close()
-	if request.Method != http.MethodPost || request.URL.Path != "/v1/mint" {
-		return writePIVBProxyError(stream, http.StatusForbidden, "PIVB_CONFIG", "ZKA PIVB routes accept only POST /v1/mint")
+	current := func() bool { return d.currentPIVBClaim(host, workspace, bundleName, generation) }
+	switch path {
+	case pivbAuthorizePath:
+		if host != "" {
+			return writePIVBProxyError(stream, http.StatusForbidden, "PIVB_CONFIG", "authorisation must run at the workspace origin")
+		}
+		return authorizePIVBRoute(stream, body, manifest, current)
+	case pivbAWSSignPath:
+		d.mu.Lock()
+		providerNode := d.state.Node.ID
+		d.mu.Unlock()
+		trusted := pivbForwardContext{OriginNodeID: originNode, WorkspaceID: workspace, Bundle: bundleName,
+			ClaimGeneration: generation, ProviderNodeID: providerNode, ProviderAttachID: ownerAttachment}
+		return d.forwardAWSSign(ctx, stream, body, manifest, trusted, current)
 	}
-	body, err := io.ReadAll(io.LimitReader(request.Body, pivbForwardBodyMax+1))
-	if err != nil || len(body) > pivbForwardBodyMax {
-		return writePIVBProxyError(stream, http.StatusBadRequest, "PIVB_CONFIG", "PIVB mint request exceeds the fixed size limit")
+	if host != "" {
+		// Preserve the existing GCP provider context on remote streams.
+		ownerAttachment = ""
 	}
 	// A caller one protocol behind sends fields this build has never heard of,
 	// so strict decoding would report a malformed request and send an operator
