@@ -969,7 +969,8 @@ func TestHookRelayBlockingChildProcess(t *testing.T) {
 		signal.Notify(interrupts, os.Interrupt)
 	}
 	payload := os.Getenv("ZKA_HOOK_RELAY_SOCKET") + "\n" + strconv.Itoa(os.Getpid()) + "\n"
-	if err := os.WriteFile(ready, []byte(payload), 0o600); err != nil {
+	// The parent treats the presence of ready as proof that the payload is complete.
+	if err := atomicWrite(ready, []byte(payload), 0o600); err != nil {
 		os.Exit(125)
 	}
 	if interrupts != nil {
